@@ -157,6 +157,7 @@ export const useCopilotStore = defineStore('copilot', () => {
       waitSeconds.value += 1
     }, 1000)
 
+    let streamMessageIndex = -1
     try {
       const res = await sendChatMessageStream(
         {
@@ -165,13 +166,29 @@ export const useCopilotStore = defineStore('copilot', () => {
           page_context: pageContext.value,
         },
         (evt) => {
+          if (evt.stage === 'delta') {
+            thinkingStage.value = 'responding'
+            if (evt.delta) {
+              if (streamMessageIndex === -1) {
+                messages.push({ role: 'assistant', text: evt.delta })
+                streamMessageIndex = messages.length - 1
+              } else {
+                const target = messages[streamMessageIndex]
+                if (target) {
+                  target.text += evt.delta
+                }
+              }
+              messageVersion.value += 1
+            }
+            return
+          }
           thinkingStage.value = evt.stage
           activeToolName.value = evt.tool_name || null
           activeToolPurpose.value = evt.purpose || null
         },
       )
 
-      messages.push({
+      const finalMessage: ChatMessageItem = {
         role: 'assistant',
         text: res.answer,
         evidence: res.evidence,
@@ -185,7 +202,12 @@ export const useCopilotStore = defineStore('copilot', () => {
         errorCode: res.error_code,
         pendingAction: res.pending_action || undefined,
         guidedSelection: res.guided_selection || undefined,
-      })
+      }
+      if (streamMessageIndex !== -1) {
+        messages.splice(streamMessageIndex, 1, finalMessage)
+      } else {
+        messages.push(finalMessage)
+      }
       messageVersion.value += 1
       lastOutcome.value = res.degraded ? 'error' : 'success'
       saveMessages()
@@ -193,7 +215,7 @@ export const useCopilotStore = defineStore('copilot', () => {
       const typed = err as { code?: string; response?: { status?: number } }
       const timedOut = ['ECONNABORTED', 'ETIMEDOUT'].includes(typed.code || '')
       const serverFailed = (typed.response?.status ?? 0) >= 500
-      messages.push({
+      const errorMessage: ChatMessageItem = {
         role: 'assistant',
         text: timedOut
           ? translateApiMessage('copilot.timeoutErrorText')
@@ -203,7 +225,12 @@ export const useCopilotStore = defineStore('copilot', () => {
         degraded: true,
         errorCode: timedOut ? 'REQUEST_TIMEOUT' : serverFailed ? 'REQUEST_SERVER_ERROR' : 'REQUEST_FAILED',
         retryQuestion: question,
-      })
+      }
+      if (streamMessageIndex !== -1) {
+        messages.splice(streamMessageIndex, 1, errorMessage)
+      } else {
+        messages.push(errorMessage)
+      }
       messageVersion.value += 1
       lastOutcome.value = 'error'
       saveMessages()

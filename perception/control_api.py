@@ -6,10 +6,11 @@ source URI or contact this server directly.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -145,17 +146,17 @@ def create_control_app(settings: CvControlSettings | None = None, service: Civil
         return _list_media_files(directory, settings.allowed_media_roots, settings.allowed_video_extensions)
 
     @app.get("/control/v1/sessions/{camera_id}/preview.mjpeg", dependencies=[Depends(require_node_token)])
-    def preview(camera_id: str) -> StreamingResponse:
+    async def preview(camera_id: str) -> StreamingResponse:
         runner = app.state.service.runners.get(camera_id)
         if runner is None:
             raise HTTPException(status_code=404, detail="monitoring session not found")
 
-        def frames() -> Iterator[bytes]:
+        async def frames() -> AsyncIterator[bytes]:
             while runner.is_running():
                 frame = runner.latest_preview_jpeg()
                 if frame:
                     yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n"
-                time.sleep(settings.preview_interval_seconds)
+                await asyncio.sleep(settings.preview_interval_seconds)
 
         return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame", headers={"Cache-Control": "no-store"})
 

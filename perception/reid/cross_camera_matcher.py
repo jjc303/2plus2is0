@@ -9,6 +9,7 @@ using cosine similarity (dot-product on L2-normalised vectors).
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -52,6 +53,7 @@ class CrossCameraMatcher:
         self._global_id_counter = 0
         # Per-camera, per-track: most recent embedding for fast lookup
         self._track_index: dict[tuple[str, int], GalleryEntry] = {}
+        self._lock = threading.Lock()
 
     def _next_global_id(self) -> str:
         self._global_id_counter += 1
@@ -72,39 +74,40 @@ class CrossCameraMatcher:
         now = current_time if current_time is not None else time.monotonic()
         key = (camera_id, track_id)
 
-        # Update existing entry
-        existing = self._track_index.get(key)
-        if existing is not None:
-            # Exponential moving average of embedding
-            alpha = 0.3
-            existing.embedding = alpha * embedding + (1 - alpha) * existing.embedding
-            existing.embedding /= np.linalg.norm(existing.embedding) + 1e-8
-            existing.last_seen = now
-            existing.frame_count += 1
-            return existing.global_id
+        with self._lock:
+            # Update existing entry
+            existing = self._track_index.get(key)
+            if existing is not None:
+                # Exponential moving average of embedding
+                alpha = 0.3
+                existing.embedding = alpha * embedding + (1 - alpha) * existing.embedding
+                existing.embedding /= np.linalg.norm(existing.embedding) + 1e-8
+                existing.last_seen = now
+                existing.frame_count += 1
+                return existing.global_id
 
-        # New track: try to match against gallery from OTHER cameras
-        matched_global_id = self._match_against_others(camera_id, embedding, now)
+            # New track: try to match against gallery from OTHER cameras
+            matched_global_id = self._match_against_others(camera_id, embedding, now)
 
-        if matched_global_id is None:
-            matched_global_id = self._next_global_id()
+            if matched_global_id is None:
+                matched_global_id = self._next_global_id()
 
-        entry = GalleryEntry(
-            track_id=track_id,
-            camera_id=camera_id,
-            global_id=matched_global_id,
-            embedding=embedding.copy(),
-            last_seen=now,
-        )
-        self._gallery.append(entry)
-        self._track_index[key] = entry
+            entry = GalleryEntry(
+                track_id=track_id,
+                camera_id=camera_id,
+                global_id=matched_global_id,
+                embedding=embedding.copy(),
+                last_seen=now,
+            )
+            self._gallery.append(entry)
+            self._track_index[key] = entry
 
-        # Evict old entries
-        self._evict(now)
+            # Evict old entries
+            self._evict(now)
 
-        if matched_global_id and matched_global_id != self._track_index.get(key, entry).global_id:
-            logger.debug("[ReID] Cross-camera match: %s:%d -> %s", camera_id, track_id, matched_global_id)
-        return matched_global_id
+            if matched_global_id and matched_global_id != self._track_index.get(key, entry).global_id:
+                logger.debug("[ReID] Cross-camera match: %s:%d -> %s", camera_id, track_id, matched_global_id)
+            return matched_global_id
 
     def _match_against_others(
         self, camera_id: str, embedding: np.ndarray, now: float
@@ -150,20 +153,22 @@ class CrossCameraMatcher:
 
     def get_global_id(self, track_id: int, camera_id: str) -> Optional[str]:
         """Look up global ID for a currently tracked person."""
-        entry = self._track_index.get((camera_id, track_id))
-        return entry.global_id if entry else None
+        with self._lock:
+            entry = self._track_index.get((camera_id, track_id))
+            return entry.global_id if entry else None
 
     def stats(self) -> dict:
-        total = len(self._gallery)
-        cameras = set(e.camera_id for e in self._gallery)
-        global_ids = set(e.global_id for e in self._gallery)
-        cross_matches = sum(1 for e in self._gallery if any(
-            oe.global_id == e.global_id and oe.camera_id != e.camera_id
-            for oe in self._gallery
-        ))
-        return {
-            "gallery_size": total,
-            "unique_cameras": len(cameras),
-            "global_persons": len(global_ids),
-            "cross_camera_matches": cross_matches,
-        }
+        with self._lock:
+            total = len(self._gallery)
+            cameras = set(e.camera_id for e in self._gallery)
+            global_ids = set(e.global_id for e in self._gallery)
+            cross_matches = sum(1 for e in self._gallery if any(
+                oe.global_id == e.global_id and oe.camera_id != e.camera_id
+                for oe in self._gallery
+            ))
+            return {
+                "gallery_size": total,
+                "unique_cameras": len(cameras),
+                "global_persons": len(global_ids),
+                "cross_camera_matches": cross_matches,
+            }

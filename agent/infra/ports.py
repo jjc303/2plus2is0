@@ -1,7 +1,7 @@
 """Infrastructure port interfaces adhering to ISP and DIP (SOLID)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -110,4 +110,13 @@ class RealtimeBroadcastPort(Protocol):
 
     def shutdown(self) -> None:
         """Shutdown pubsub listeners and free connections."""
+        ...
+
+
+@runtime_checkable
+class AsyncRealtimeBroadcastPort(Protocol):
+    """Optional ISP extension for non-blocking asyncio SSE consumers."""
+
+    def subscribe_async(self) -> AsyncIterator[dict[str, Any]]:
+        """Asynchronously yield real-time broadcast events without threadpool polling."""
         ...

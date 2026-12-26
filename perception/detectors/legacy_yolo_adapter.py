@@ -15,6 +15,18 @@ from perception.schemas.detection import BoundingBox, DetectionResult
 DEFAULT_LEGACY_CLASS_NAMES: tuple[str, ...] = ("person", "head", "helmet")
 
 
+def _resolve_torch_device(requested: str) -> torch.device:
+    """Resolve device strings ('cpu', 'cuda', 'cuda:0', '0') without mutating CUDA_VISIBLE_DEVICES."""
+    dev = requested.strip().lower()
+    if not dev or dev == "cpu" or not torch.cuda.is_available():
+        return torch.device("cpu")
+    if dev == "cuda":
+        return torch.device("cuda:0")
+    if dev.isdigit():
+        return torch.device(f"cuda:{dev}")
+    return torch.device(dev)
+
+
 class LegacyYOLOv5Adapter(BaseDetector):
     """
     Adapter pattern implementation that wraps Smart_Construction's native YOLOv5 v2.x models
@@ -52,20 +64,18 @@ class LegacyYOLOv5Adapter(BaseDetector):
             raise FileNotFoundError(f"Model weight file not found: {weights_path}")
 
         self._ensure_legacy_import_path()
-        from models.experimental import attempt_load
-        from utils.torch_utils import select_device
         from utils.utils import check_img_size
 
         target_dev = get_optimal_device(device or self.device_str)
-        self.device = select_device(target_dev if target_dev != "cpu" else "cpu")
-        self.half = self.device.type != "cpu"
+        self.device = _resolve_torch_device(target_dev)
+        self.half = self.device.type == "cuda"
 
         # Load weights with PyTorch 2.6+ backward compatibility
         try:
             ckpt = torch.load(str(p), map_location=self.device, weights_only=False)
         except TypeError:
             ckpt = torch.load(str(p), map_location=self.device)
-        self.model = ckpt["model"].float().fuse().eval()
+        self.model = ckpt["model"].float().fuse().to(self.device).eval()
         self.img_size = check_img_size(self.img_size, s=self.model.stride.max())
 
         if self.half:

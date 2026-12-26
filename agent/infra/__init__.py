@@ -22,6 +22,7 @@ from agent.infra.messaging import (
     RedisPubSubBroadcastAdapter,
 )
 from agent.infra.ports import (
+    AsyncRealtimeBroadcastPort,
     CachePort,
     DistributedLockPort,
     EventStreamPort,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AsyncRealtimeBroadcastPort",
     "CachePort",
     "DirectEventStreamAdapter",
     "DistributedLockPort",

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 import secrets
 from datetime import datetime, timezone
 from typing import Any
@@ -49,6 +51,25 @@ class CameraManagementService:
         self.lock_ttl_seconds = max(5, lock_ttl_seconds)
         self.cache = cache
         self.broadcaster = broadcaster
+        self._async_client: httpx.AsyncClient | None = None
+        self._async_client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        current_loop = asyncio.get_running_loop()
+        if (
+            self._async_client is None
+            or self._async_client.is_closed
+            or (self._async_client_loop is not None and self._async_client_loop is not current_loop)
+        ):
+            self._async_client = httpx.AsyncClient(trust_env=False)
+            self._async_client_loop = current_loop
+        return self._async_client
+
+    async def aclose(self) -> None:
+        if self._async_client is not None and not self._async_client.is_closed:
+            await self._async_client.aclose()
+        self._async_client = None
+        self._async_client_loop = None
 
     def _fernet(self) -> Fernet:
         if not self.encryption_key:
@@ -189,6 +210,42 @@ class CameraManagementService:
             session.expunge(camera)
             session.expunge(node)
             return camera, node
+
+    def _resolve_node_preview_endpoint(self, camera_id: str, suffix: str) -> tuple[str, dict[str, str]]:
+        _, node = self.get_camera_and_node(camera_id)
+        token = self._decrypt(node.control_token_encrypted)
+        return f"{node.control_url}/control/v1/sessions/{camera_id}/{suffix}", {"Authorization": f"Bearer {token}"}
+
+    async def open_camera_preview_stream(self, camera_id: str) -> AsyncIterator[bytes]:
+        """Resolve preview target & credentials internally, returning an async MJPEG chunk iterator."""
+        url, headers = await asyncio.to_thread(self._resolve_node_preview_endpoint, camera_id, "preview.mjpeg")
+        client = self._get_async_client()
+
+        async def _stream() -> AsyncIterator[bytes]:
+            try:
+                async with client.stream("GET", url, headers=headers, timeout=None) as response:
+                    response.raise_for_status()
+                    async for chunk in response.aiter_bytes():
+                        if chunk:
+                            yield chunk
+            except (httpx.HTTPError, asyncio.CancelledError):
+                return
+
+        return _stream()
+
+    def _fetch_camera_preview_jpeg_sync(self, camera_id: str) -> bytes:
+        url, headers = self._resolve_node_preview_endpoint(camera_id, "preview.jpg")
+        try:
+            with httpx.Client(trust_env=False, timeout=self.control_timeout_seconds) as client:
+                response = client.get(url, headers=headers)
+                response.raise_for_status()
+                return response.content
+        except httpx.HTTPError as exc:
+            raise CameraManagementError(f"CV preview frame request failed: {exc}") from exc
+
+    async def fetch_camera_preview_jpeg(self, camera_id: str) -> bytes:
+        """Fetch a single annotated JPEG frame without blocking the event loop or leaking credentials."""
+        return await asyncio.to_thread(self._fetch_camera_preview_jpeg_sync, camera_id)
 
     def reconcile_node(self, node_id: str) -> None:
         """Best-effort recovery invoked after a CV node heartbeat.

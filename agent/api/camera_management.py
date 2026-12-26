@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
-
-import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
@@ -87,40 +84,22 @@ def stop_monitoring(camera_id: str, service: CameraManagementService = Depends(g
 
 
 @router.get("/cameras/{camera_id}/preview")
-def proxy_preview(camera_id: str, service: CameraManagementService = Depends(get_camera_management_service)) -> StreamingResponse:
+async def proxy_preview(camera_id: str, service: CameraManagementService = Depends(get_camera_management_service)) -> StreamingResponse:
     try:
-        _, node = service.get_camera_and_node(camera_id)
-        token = service._decrypt(node.control_token_encrypted)
+        stream = await service.open_camera_preview_stream(camera_id)
     except Exception as exc:
         raise _http_error(exc) from exc
-
-    def stream() -> Iterator[bytes]:
-        try:
-            with httpx.Client(trust_env=False, timeout=None) as client:
-                with client.stream("GET", f"{node.control_url}/control/v1/sessions/{camera_id}/preview.mjpeg", headers={"Authorization": f"Bearer {token}"}) as response:
-                    response.raise_for_status()
-                    yield from response.iter_bytes()
-        except httpx.HTTPError:
-            return
-
-    return StreamingResponse(stream(), media_type="multipart/x-mixed-replace; boundary=frame", headers={"Cache-Control": "no-store"})
+    return StreamingResponse(stream, media_type="multipart/x-mixed-replace; boundary=frame", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/cameras/{camera_id}/preview.jpg")
-def proxy_preview_jpeg(camera_id: str, service: CameraManagementService = Depends(get_camera_management_service)) -> Response:
+async def proxy_preview_jpeg(camera_id: str, service: CameraManagementService = Depends(get_camera_management_service)) -> Response:
     """Proxy one newest CV frame; used by the zone editor's pause action."""
     try:
-        _, node = service.get_camera_and_node(camera_id)
-        token = service._decrypt(node.control_token_encrypted)
-        with httpx.Client(trust_env=False, timeout=service.control_timeout_seconds) as client:
-            upstream = client.get(
-                f"{node.control_url}/control/v1/sessions/{camera_id}/preview.jpg",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            upstream.raise_for_status()
+        content = await service.fetch_camera_preview_jpeg(camera_id)
     except Exception as exc:
         raise _http_error(exc) from exc
-    return Response(content=upstream.content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    return Response(content=content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @internal_router.put("/{node_id}/heartbeat", response_model=CvNodeResponse)

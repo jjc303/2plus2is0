@@ -25,7 +25,7 @@ from perception.schemas.contract_v1 import (
 )
 from perception.schemas.detection import ViolationEvent, ViolationType, ViolationSeverity
 from perception.geometry.danger_zone import DangerZone, load_danger_zones_from_json
-from perception.detectors.base import BaseDetector, get_optimal_device
+from perception.detectors.base import BaseDetector, ThreadSafeDetector, get_optimal_device
 from perception.detectors.legacy_yolo_adapter import LegacyYOLOv5Adapter
 from perception.tracking.safety_pipeline import SafetyPerceptionPipeline, PipelineFrameResult
 from perception.storage.event_store import EventStore
@@ -436,7 +436,12 @@ class CivilSafetyPerceptionService:
         self.event_store = event_store or EventStore()
         self.runners: Dict[str, CameraSessionRunner] = {}
         self.weights_path = weights_path
-        self._detector = detector
+        self._detector = (
+            detector
+            if (detector is None or isinstance(detector, ThreadSafeDetector))
+            else ThreadSafeDetector(detector)
+        )
+        self._detector_lock = threading.Lock()
 
         # Cross-camera person re-identification (shared across all cameras)
         self._reid_enabled = reid_enabled
@@ -449,11 +454,19 @@ class CivilSafetyPerceptionService:
     @property
     def detector(self) -> BaseDetector:
         if self._detector is None:
-            w_path = self.weights_path or str(DEFAULT_WEIGHTS_PATH)
-            det = LegacyYOLOv5Adapter(device=self.device)
-            if Path(w_path).is_file():
-                det.load_model(w_path, device=self.device)
-            self._detector = det
+            with self._detector_lock:
+                if self._detector is None:
+                    w_path = self.weights_path or str(DEFAULT_WEIGHTS_PATH)
+                    backend = os.getenv("CV_DETECTOR_BACKEND", "legacy_yolov5").strip().lower()
+                    if backend == "ultralytics":
+                        from perception.detectors.ultralytics_detector import UltralyticsDetector
+
+                        det: BaseDetector = UltralyticsDetector(device=self.device)
+                    else:
+                        det = LegacyYOLOv5Adapter(device=self.device)
+                    if Path(w_path).is_file():
+                        det.load_model(w_path, device=self.device)
+                    self._detector = ThreadSafeDetector(det)
         return self._detector
 
     def start_monitoring(

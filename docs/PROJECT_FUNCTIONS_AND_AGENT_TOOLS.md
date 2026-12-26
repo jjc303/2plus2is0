@@ -1,6 +1,6 @@
 # 智慧施工安全智能体：项目功能与 Agent 工具总览
 
-> 依据当前仓库代码整理，更新日期：2026-11-18。本文描述已经接入的功能与代码边界；能否实际使用还取决于数据库迁移、模型与向量库配置、CV 节点及网络可达性。文中的“Agent 工具”特指聊天图向模型提供的工具目录，不等同于所有 FastAPI 接口。
+> 依据当前仓库代码整理，更新日期：2026-12-26。本文描述已经接入的功能与代码边界；能否实际使用还取决于数据库迁移、模型与向量库配置、CV 节点及网络可达性。文中的“Agent 工具”特指聊天图向模型提供的工具目录，不等同于所有 FastAPI 接口。
 
 ## 1. 项目定位与架构
 
@@ -10,9 +10,9 @@
 | --- | --- | --- |
 | Web | Vue 3、TypeScript、Vite、Pinia、`vue-i18n`、Element Plus、ECharts、Konva | 监控、事件、整改、标定、聊天、学习中心与工人答题界面；支持 SSE 实时事件流、简繁热切换与依赖倒置 API 层 |
 | Agent API | FastAPI、Pydantic、SQLAlchemy、Alembic、`zhconv` | 业务接口、工具编排、待确认写操作、知识库与学习任务、SSE 实时推流与多语种出参投影 |
-| Agent 模型 | LangGraph、DeepSeek 兼容接口；可切换 Fake 适配器 | 选择工具、生成回答、报告、教育建议和培训材料 |
-| 数据与缓存 | MySQL；ChromaDB；Redis 6+（含内存降级）；本地文档与快照 | 业务持久化、向量索引、分布式互斥锁(Watchdog)、高频缓存及可靠消息流 |
-| CV 节点 | PyTorch、Ultralytics、OpenCV、跟踪和本地控制 API | 解码视频、检测人员与安全帽、判断危险区域、发布事件和状态 |
+| Agent 模型 | LangGraph、DeepSeek / OpenAI 兼容接口（支持流式输出）；可切换 Fake 适配器 | 选择工具、流式生成回答、报告、教育建议和培训材料 |
+| 数据与缓存 | MySQL（显式连接池 + 短事务）；ChromaDB；Redis 6+（含内存降级与 Pub/Sub 断线重连）；本地文档与快照 | 业务持久化、向量索引、分布式互斥锁(Watchdog)、高频缓存及可靠消息流 |
+| CV 节点 | PyTorch、Ultralytics/YOLOv5（`ThreadSafeDetector`）、OpenCV、SQLite WAL、跟踪和本地控制 API | 解码视频、并发安全检测人员与安全帽、判断危险区域、异步 MJPEG 预览、发布事件和状态 |
 
 ```mermaid
 graph LR
@@ -34,10 +34,10 @@ graph LR
 
 ## 2. Agent 的回答与工具调用机制
 
-1. 浏览器向 `POST /api/v1/agent/chat`（或流式 `POST /api/v1/agent/chat/stream`）提交问题及 `conversation_id`。后端读取 MySQL 中尚未过期的短期会话上下文，并在请求入口按 `LEARNING_TIMEZONE` 冻结一次分钟级 `[当前时间]` 上下文（含星期几与时区偏移）拼在最新用户消息前传入模型，保持 `SystemMessage` 静态以命中 KV Cache，且不污染持久化会话记忆。
+1. 浏览器向 `POST /api/v1/agent/chat`（或流式 `POST /api/v1/agent/chat/stream`）提交问题及 `conversation_id`。后端先以短事务读取 MySQL 中尚未过期的短期会话上下文并立即释放数据库连接（RAG 与 LLM 调用期间零 DB 会话占用），同时在请求入口按 `LEARNING_TIMEZONE` 冻结一次分钟级 `[当前时间]` 上下文（含星期几与时区偏移）拼在最新用户消息前传入模型，保持 `SystemMessage` 静态以命中 KV Cache，且不污染持久化会话记忆。
 2. 如果启用 RAG，**每轮**先按当前问题自动检索工程规范片段，形成回答上下文；事故报告不在这个自动步骤中，只有模型选择 `search_knowledge` 时才检索。规范检索失败时会标记降级，不允许据此编造标准。
 3. 模型只能从运行时提供的工具目录选择工具，并提交符合 `ToolDecision` 的结构化参数（时间筛选与截止时间支持直接提交带 `+08:00` 等偏移的 ISO 8601 字符串，由 `ViolationQuery` / `ToolDecision` 自动归一化为 UTC 查库）。图根据返回结果最多执行 `AGENT_TOOL_MAX_CALLS` 次工具调用，配置允许 1～5 次（默认 4 次）。无必要工具时直接回答。
-4. 查询结果可附事件证据、知识片段出处、报告或培训预览卡片、工具调用轨迹；返回给模型生成回答的工具结果会在保留 `*_utc` 契约的同时附加 `*_local` 本地时间字段（含星期与时区），避免模型跨零点换算出错。回答中出现无法由规范片段支持的标准名称、编号或条款时，服务会拒绝该回答。
+4. 查询结果可附事件证据、知识片段出处、报告或培训预览卡片、工具调用轨迹；返回给模型生成回答的工具结果会在保留 `*_utc` 契约的同时附加 `*_local` 本地时间字段（含星期与时区），避免模型跨零点换算出错。流式接口下若模型实现 `StreamingChatModelPort`，会在 `responding` 阶段逐块推送 `stage="delta"` 增量文本，回答结束后仍执行 `standards_guard` 规范校验，并通过最终 `stage="completed"` 载荷在前端原子替换定稿；回答中出现无法由规范片段支持的标准名称、编号或条款时，服务会拒绝该回答。
 5. 写工具只**创建服务端待确认操作**；浏览器另行调用确认或取消接口后，才执行数据库写入或 CV 控制。待确认操作绑定页面会话，默认 15 分钟过期，执行过程留有审计记录。
 
 注意：聊天图动态加入部分工具。基础安全查询始终注册；学习工具在 `LearningService` 可用时注册；知识工具在 RAG 可用时出现；写工具依赖写操作服务。下表按完整服务装配后的目录统计，共 **30 个 Agent 工具**：只读查询 15 个、只读引导 3 个、需确认的写工具 12 个。其中基础查询 6 个和学习查询 7 个由 `ToolRegistry` 注册，其余由聊天图加入目录并分派执行。
@@ -69,7 +69,7 @@ graph LR
 | 工具名 | 作用 | 主要输入 / 返回 |
 | --- | --- | --- |
 | `get_learning_overview` | 读取本周事件、高风险事件、主要风险及培训完成情况 | 无输入；基于当前数据库统计 |
-| `get_learning_insights` | 读取本周风险关联的推荐事故案例和 AI 教育建议 | 无输入；教育建议在进程内短期缓存 |
+| `get_learning_insights` | 读取本周风险关联的推荐事故案例和 AI 教育建议 | 无输入；教育建议统一经 `CachePort`（Redis 或内存降级）短期缓存 |
 | `list_safety_reports` | 列出最近报告的真实 ID、周期、状态、事件数、摘要及 PDF 地址 | 无输入；用于先找到报告 |
 | `get_safety_report` | 读取指定报告的统计、正文和引用 | 必须提供 `report_id` |
 | `list_training_tasks` | 列出培训任务 ID、来源报告、标题、状态、人数及材料摘要 | 无输入；用于先找到培训 |
@@ -151,7 +151,7 @@ graph LR
 
 ### 3.3 学习中心业务流程
 
-1. **概览与建议**：从 MySQL 实时汇总本周违规、高风险事件、主要风险、培训目标与完成情况。推荐案例和 AI 教育建议另行加载，在进程内按本周风险缓存；`LEARNING_INSIGHTS_TTL_SECONDS` 默认 600 秒，页面可强制刷新。
+1. **概览与建议**：从 MySQL 实时汇总本周违规、高风险事件、主要风险、培训目标与完成情况。推荐案例和 AI 教育建议另行加载，统一经 `CachePort`（Redis 或内存降级）按本周风险缓存；`LEARNING_INSIGHTS_TTL_SECONDS` 默认 600 秒，页面可强制刷新。
 2. **安全报告**：对指定的半开区间 `[开始 UTC, 结束 UTC)` 统计事件；排除 `FALSE_ALARM`；统计类型、严重程度、区域及重复出现次数。重复口径是同摄像头、同区域、同违规类型的再次出现，**不是人员去重或同一人重复违规**。模型结合统计和可用规范生成总结、风险分析、整改建议。草稿可编辑；确认后使用 WeasyPrint 模板生成 PDF。
 3. **资料与案例**：按文本、风险类型、类型和时间检索文档；事故案例详情可基于原文片段生成经过、原因、风险点和防范措施；规范详情可查看原文片段和有效性。上传资料可补日期、风险标签、来源和摘要。
 4. **培训任务**：以已确认报告为基础，可选择最多 10 份事故案例或规范；模型生成学习材料和 1～20 道单选题。出题提示词要求具体施工情境、可追溯依据，避免考查统计次数和系统枚举代码。草稿可人工校对、编辑材料及答案；发布后生成学习链接和二维码，已发布任务不能再编辑草稿。
@@ -191,11 +191,11 @@ graph LR
 
 | 配置组 | 关键变量 | 用途 |
 | --- | --- | --- |
-| 数据库与 API | `AGENT_DATABASE_URL`、`AGENT_BIND_HOST`、`AGENT_PORT`、`AGENT_CORS_ORIGINS` | MySQL 连接、监听与浏览器跨域 |
-| 模型与工具 | `AGENT_LLM_PROVIDER`、`AGENT_LLM_MODEL`、`AGENT_LLM_API_KEY`、`AGENT_TOOL_MAX_CALLS` | DeepSeek/Fake 选择、工具步数 |
+| 数据库与 API | `AGENT_DATABASE_URL`、`AGENT_BIND_HOST`、`AGENT_PORT`、`AGENT_CORS_ORIGINS`、`AGENT_ENABLE_BACKGROUND_WORKERS` | MySQL 连接、监听、跨域与多 Worker 后台同步/消费开关 |
+| 模型与工具 | `AGENT_LLM_PROVIDER`、`AGENT_LLM_MODEL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_REASONING_EFFORT`、`AGENT_TOOL_MAX_CALLS` | DeepSeek / `openai_compatible` / Fake 选择、可选推理强度与工具步数 |
 | 会话 | `AGENT_MEMORY_ENABLED`、`AGENT_MEMORY_TTL_HOURS`、`AGENT_MEMORY_RECENT_TURNS` | 短期记忆及保留策略 |
 | 知识库 | `AGENT_RAG_ENABLED`、`AGENT_RAG_INBOX_DIRECTORY`、两个子目录配置、Embedding 配置、`AGENT_RAG_SYNC_INTERVAL_SECONDS` | 文档扫描、向量化与检索 |
-| 摄像头与媒体 | `AGENT_CREDENTIAL_ENCRYPTION_KEY`、`CV_ALLOWED_MEDIA_ROOTS`、`AGENT_MEDIA_ROOT`、`CV_SNAPSHOT_DIR` | 凭据保护、文件白名单与快照共享目录 |
+| 摄像头与媒体 | `AGENT_CREDENTIAL_ENCRYPTION_KEY`、`CV_DETECTOR_BACKEND`、`CV_ALLOWED_MEDIA_ROOTS`、`AGENT_MEDIA_ROOT`、`CV_SNAPSHOT_DIR` | 凭据保护、CV 检测后端切换（`legacy_yolov5`/`ultralytics`）、文件白名单与快照共享目录 |
 | 学习中心 | `LEARNING_REPORT_DIRECTORY`、`LEARNING_TIMEZONE`、`LEARNING_PUBLIC_BASE_URL`、`LEARNING_INSIGHTS_TTL_SECONDS` | PDF、统计时区、二维码地址与建议缓存 |
 | 前端 | `VITE_API_BASE_URL`、`VITE_DEV_API_TARGET`、`VITE_LEARNING_TIMEZONE` | API 地址、开发代理与显示时区 |
 

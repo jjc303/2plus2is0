@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Protocol, Sequence
+from collections.abc import Iterator, Sequence
+from typing import Any, Protocol, runtime_checkable
 
 from agent.contracts.chat import ToolDecision, ToolResult
 
@@ -39,3 +40,20 @@ class ChatModelPort(Protocol):
         response_locale: str = "zh-CN",
     ) -> dict[str, Any]:
         """Generate a JSON object from bounded, server supplied evidence."""
+
+
+@runtime_checkable
+class StreamingChatModelPort(Protocol):
+    """Optional ISP extension for providers capable of incremental token streaming."""
+
+    def respond_stream(
+        self,
+        question: str,
+        results: Sequence[ToolResult],
+        memory_context: str = "",
+        tool_catalog: Sequence[dict[str, str]] = (),
+        capability_status: dict[str, Any] | None = None,
+        response_locale: str = "zh-CN",
+        request_time_context: str = "",
+    ) -> Iterator[str]:
+        """Yield incremental text deltas for a user-facing answer."""

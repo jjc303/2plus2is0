@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple
@@ -55,6 +56,35 @@ class BaseDetector(ABC):
         :return: DetectionResult schema object
         """
         pass
+
+
+class ThreadSafeDetector(BaseDetector):
+    """Decorator serializing detect()/load_model() calls across concurrent camera threads (OCP/LSP)."""
+
+    def __init__(self, inner: BaseDetector) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+
+    @property
+    def inner(self) -> BaseDetector:
+        return self._inner
+
+    def load_model(self, weights_path: str, device: str = "cpu") -> None:
+        with self._lock:
+            self._inner.load_model(weights_path, device=device)
+
+    def detect(
+        self,
+        image: np.ndarray,
+        conf_threshold: float = 0.4,
+        iou_threshold: float = 0.5,
+    ) -> DetectionResult:
+        with self._lock:
+            return self._inner.detect(
+                image,
+                conf_threshold=conf_threshold,
+                iou_threshold=iou_threshold,
+            )
 
 
 class MockDetector(BaseDetector):

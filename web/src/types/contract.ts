@@ -185,6 +185,7 @@ export type ChatStreamStage =
   | 'selecting_tool'
   | 'executing_tool'
   | 'responding'
+  | 'delta'
   | 'completed'
   | 'error';
 
@@ -192,6 +193,7 @@ export interface ChatStreamEvent {
   stage: ChatStreamStage;
   tool_name?: string | null;
   purpose?: string | null;
+  delta?: string | null;
   detail?: string | null;
   response?: ChatResponse | null;
 }

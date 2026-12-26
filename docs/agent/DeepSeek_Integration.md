@@ -1,22 +1,24 @@
-# DeepSeek 接入说明
+# DeepSeek / OpenAI 兼容模型接入说明
 
 ## 已实现的接入方式
 
-Agent 通过 LangChain `ChatOpenAI` 使用 DeepSeek 的 OpenAI 兼容接口。模型适配器只实现 `ChatModelPort`，不持有数据库会话；工具白名单、参数校验、调用上限和 MySQL 访问仍由 LangGraph 与应用层控制。
+Agent 通过 LangChain `ChatOpenAI` 对接 DeepSeek 及任意 OpenAI 兼容接口（`AGENT_LLM_PROVIDER=deepseek` 或 `openai_compatible`）。模型适配器同时实现 `ChatModelPort` 与可选流式扩展 `StreamingChatModelPort`（`respond_stream`），不持有数据库会话；工具白名单、参数校验、调用上限和 MySQL 访问仍由 LangGraph 与应用层控制。
 
-工具决策阶段强制请求 JSON 对象，并由服务端再次解析为 `ToolDecision`。回答阶段只接收已验证的工具结果。模型的原始 reasoning/thinking 内容不会写入审计、数据库或 API 响应。
+工具决策阶段强制请求 JSON 对象，并由服务端再次解析为 `ToolDecision`。回答阶段只接收已验证的工具结果，并在 `/api/v1/agent/chat/stream` 中通过 `stage="delta"` 逐块流式输出（回答完毕后仍经 `standards_guard` 规范校验，由最终 `completed` 响应定稿）。模型的原始 reasoning/thinking 内容不会写入审计、数据库或 API 响应。
 
 ## 配置
 
 在部署环境中注入以下变量，密钥不要提交到 Git：
 
 ```bash
-# 可省略；DeepSeek 是默认提供方。
+# 支持 deepseek（默认）、openai_compatible（任意 OpenAI 兼容网关/新一代模型）或 fake（离线测试桩）
 export AGENT_LLM_PROVIDER='deepseek'
 export AGENT_LLM_MODEL='deepseek-flash'
 export AGENT_LLM_BASE_URL='https://api.deepseek.com'
-export AGENT_LLM_API_KEY='你的 DeepSeek API Key'
+export AGENT_LLM_API_KEY='你的 API Key'
 export AGENT_LLM_TIMEOUT_SECONDS='20'
+# 可选：推理强度参数，仅在目标模型/网关支持 reasoning_effort 时透传；留空则不传递
+export AGENT_LLM_REASONING_EFFORT=''
 export AGENT_TOOL_MAX_CALLS='4'
 ```
 
@@ -26,7 +28,7 @@ export AGENT_TOOL_MAX_CALLS='4'
 python3 -m uvicorn agent.main:create_app --factory --host 0.0.0.0 --port 8000
 ```
 
-未设置 `AGENT_LLM_PROVIDER` 时使用 `deepseek`。因此正常启动必须提供 `AGENT_LLM_API_KEY`；未提供 Key 时服务会拒绝启动。离线开发和 CI 请显式设置 `AGENT_LLM_PROVIDER=fake`，不会访问外部模型。
+未设置 `AGENT_LLM_PROVIDER` 时使用 `deepseek`。当提供方为 `deepseek` 或 `openai_compatible` 时必须提供 `AGENT_LLM_API_KEY`，未提供 Key 时服务会拒绝启动。离线开发和 CI 请显式设置 `AGENT_LLM_PROVIDER=fake`，不会访问外部模型。
 
 ## 请求示例
 

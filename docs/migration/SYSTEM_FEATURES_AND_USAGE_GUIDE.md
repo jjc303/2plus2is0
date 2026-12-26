@@ -29,7 +29,7 @@
 - [4. 快速上手与操作指南](#4-快速上手与操作指南)
   - [4.1 环境准备与依赖安装](#41-环境准备与依赖安装)
   - [4.2 感知子系统 CLI 命令行运行](#42-感知子系统-cli-命令行运行)
-  - [4.3 感知子系统 GUI 桌面客户端运行](#43-感知子系统-gui-桌面客户端运行)
+  - [4.3 实时预览与区域标定](#43-实时预览与区域标定)
   - [4.4 启动 Agent 智能体后台服务](#44-启动-agent-智能体后台服务)
   - [4.5 CV 与 Agent 端到端全链路实操演练](#45-cv-与-agent-端到端全链路实操演练)
 - [5. 关键 API 接口与命令行参数参考](#5-关键-api-接口与命令行参数参考)
@@ -66,14 +66,14 @@ flowchart TD
     end
 
     subgraph S3["当前仓库提供的交互入口"]
+        Web["Web 控制台 (Vue 3 实时预览 / 标定 / 助手)"]
         Docs["FastAPI /docs"]
         CLI["感知运维 CLI (perception.cli)"]
-        GUI["本地桌面批处理客户端"]
     end
 
+    APIGW --> Web
     APIGW --> Docs
     Runner -.-> CLI
-    Det -.-> GUI
 ```
 
 ### 核心设计原则
@@ -89,9 +89,9 @@ flowchart TD
 感知层代码位于 `perception/` 目录下，具备从像素解码到事件上报的完整闭环能力。
 
 ### 2.1 目标检测与多模型适配
-- **统一抽象基类 [`BaseDetector`](../../perception/detectors/base.py)**：定义统一的 `load_model()` 与 `detect()` 接口，业务层面向接口编程；
-- **旧版 YOLO 适配器 [`LegacyYOLOv5Adapter`](../../perception/detectors/legacy_yolo_adapter.py)**：加载 `helmet_head_person_s.pt` 三分类（`person`、`head`、`helmet`）权重；
-- **现代 YOLO 适配器 [`UltralyticsDetector`](../../perception/detectors/ultralytics_detector.py)**：基于 Ultralytics 引擎加载兼容权重；实际支持范围取决于已安装的 Ultralytics 版本和权重格式；
+- **统一抽象基类 [`BaseDetector`](../../perception/detectors/base.py) 与线程安全装饰器 `ThreadSafeDetector`**：定义统一的 `load_model()` 与 `detect()` 接口，由 `ThreadSafeDetector` 串行化多路摄像头共享推理，业务层面向接口编程；
+- **旧版 YOLO 适配器 [`LegacyYOLOv5Adapter`](../../perception/detectors/legacy_yolo_adapter.py)**：加载 `helmet_head_person_s.pt` 三分类（`person`、`head`、`helmet`）权重，内部直接解析 `torch.device` 避免篡改全局 `CUDA_VISIBLE_DEVICES`；
+- **现代 YOLO 适配器 [`UltralyticsDetector`](../../perception/detectors/ultralytics_detector.py)**：可通过环境变量 `CV_DETECTOR_BACKEND=ultralytics`（默认 `legacy_yolov5`）无侵入切换；
 - **设备自动仲裁 (`get_optimal_device`)**：支持命令行显式指定、`PERCEPTION_DEVICE` 环境变量、CUDA 自动检测与 CPU 自动回落。
 
 ### 2.2 多相机隔离的目标追踪 (ByteTrack)
@@ -106,7 +106,7 @@ flowchart TD
 ### 2.4 电子围栏判定与双向坐标变换
 - **脚底触地几何点（Feet Ground Point）**：取人员边界框底边中点 $(x_{\text{mid}}, y_2)$ 作为判定基准；与传统用中心点判定相比，彻底解决了施工人员身体切入边缘时的漏报问题；
 - **任意多边形包含判断**：基于 OpenCV 射线交叉法与点到多边形测试算法；
-- **GUI 双向坐标等比例映射**：在播放器视口存在黑边（Letterbox）时，严格计算 Padding 与 Scale，确保 UI 鼠标绘制坐标与视频原始分辨率之间取整误差 $\le 1$ 像素。
+- **Web Canvas 双向坐标等比例映射**：在 Web 标定视口存在缩放/黑边（Letterbox）时，严格计算 Padding 与 Scale，确保页面鼠标绘制坐标与视频原始分辨率之间取整误差 $\le 1$ 像素。
 
 ### 2.5 单调时钟防抖状态机与滞留告警
 - **时间基准**：运行中的实时流和本地文件回放均将 `time.monotonic()` 传给防抖状态机；它与会话的 `TimeAnchor` 使用同一时钟域，确保 `occurred_at_utc`、`resolved_at_utc` 是当前审计时间。视频 FPS/PTS 仅用于播放节流与媒体定位，绝不能直接作为 `TimeAnchor` 的输入；
@@ -117,7 +117,7 @@ flowchart TD
   - **未戴安全帽防抖**：目标连续未戴安全帽超过 $T_{\text{helmet}}$ 帧才触发违规，避免偶尔低头遮挡产生的瞬态误报。
 
 ### 2.6 本地持久化与快照渲染 (EventStore)
-- **SQLite 事件存储**：在 [`perception/storage/event_store.py`](../../perception/storage/event_store.py) 中自动维护本地 `violation_events` 表；
+- **SQLite WAL 事件存储**：在 [`perception/storage/event_store.py`](../../perception/storage/event_store.py) 与 [`OutboxStore`](../../perception/services/event_publisher.py) 中自动维护本地表，统一开启 `WAL` 模式、`busy_timeout=10000`、进程内写锁及 `closing` 确定性连接关闭，保障多摄像头线程并发读写无锁冲突与连接泄漏；
 - **可视化违规快照生成**：事件持久化时可在原图上叠加区域、目标框和事件文字，并保存 JPEG 快照；具体标注内容随事件类型和可用图像数据而定；
 - **标准路径契约**：统一存储至 `snapshots/YYYYMMDD/{event_uuid}.jpg`。
 
@@ -280,17 +280,9 @@ python3 -m perception.cli report --date 2026-09-25 --event-db data/events.db
 
 ---
 
-### 4.3 感知子系统 GUI 桌面客户端运行
+### 4.3 实时预览与区域标定
 
-在有图形界面的开发机上，支持鼠标实时交互与绘制电子围栏。
-
-```bash
-python3 -m perception.gui.app
-```
-
-- 客户端用于选择本地图片或视频、执行批处理推理、预览结果及打开结果目录；并非多相机监控控制台。
-- 它优先使用 `PERCEPTION_MODEL_WEIGHTS` 指向的现有权重；否则依次尝试仓库内的默认权重。均不可用时会使用 `MockDetector`，只适合演示和测试，不代表真实检测结果。
-- 默认危险区来自 [`perception/configs/default_danger_zones.json`](../../perception/configs/default_danger_zones.json)。
+系统已全面收敛至 Web 控制台进行摄像头管理、实时 MJPEG 预览与危险区域多边形标定，不再维护独立 PyQt 桌面端。默认危险区参考 [`perception/configs/default_danger_zones.json`](../../perception/configs/default_danger_zones.json)。
 
 ---
 

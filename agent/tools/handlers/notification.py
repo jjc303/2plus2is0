@@ -36,7 +36,8 @@ def _resolve_notification_description(ctx: ToolContext) -> str:
 def _send_feishu_notification(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
     if ctx.notification_service is None or not ctx.notification_service.is_configured:
         raise RuntimeError("notification service is not configured")
-    stats = ctx.repository.get_statistics(ViolationQuery(limit=20))
+    with ctx.violation_repository() as repo:
+        stats = repo.get_statistics(ViolationQuery(limit=20))
     title = (decision.notification_title or "施工现场安全态势通报").strip()
     custom_body = (decision.notification_content or "").strip()
     summary_md = (

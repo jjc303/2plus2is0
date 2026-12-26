@@ -12,14 +12,20 @@ if TYPE_CHECKING:
 
 ProviderBuilder = Callable[["Settings"], ChatModelPort]
 
-_PROVIDERS: dict[str, ProviderBuilder] = {
-    "fake": lambda _s: FakeChatModel(),
-    "deepseek": lambda s: DeepSeekChatModel(
+def _build_openai_compatible_model(s: "Settings") -> ChatModelPort:
+    return DeepSeekChatModel(
         api_key=s.llm_api_key,
         model_name=s.llm_model,
         base_url=s.llm_base_url,
         timeout_seconds=s.llm_timeout_seconds,
-    ),
+        reasoning_effort=s.llm_reasoning_effort,
+    )
+
+
+_PROVIDERS: dict[str, ProviderBuilder] = {
+    "fake": lambda _s: FakeChatModel(),
+    "deepseek": _build_openai_compatible_model,
+    "openai_compatible": _build_openai_compatible_model,
 }
 
 

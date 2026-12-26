@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import json
 import logging
 import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import requests
 
@@ -31,15 +33,25 @@ class OutboxStore:
     def __init__(self, db_path: Union[str, Path] = DEFAULT_OUTBOX_DB):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.Lock()
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
         return conn
 
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._get_connection()) as conn:
+            with conn:
+                yield conn
+
     def _init_db(self) -> None:
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outbox_events (
@@ -69,7 +81,7 @@ class OutboxStore:
         """
         now = time.time()
         payload_str = json.dumps(payload_dict, ensure_ascii=False)
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO outbox_events (event_uuid, payload_json, retry_count, next_retry_at, last_error, created_at, delivered_at)
@@ -86,7 +98,7 @@ class OutboxStore:
 
     def mark_delivered(self, event_uuid: str, delivered_at: Optional[float] = None) -> None:
         ts = delivered_at if delivered_at is not None else time.time()
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
             conn.execute(
                 """
                 UPDATE outbox_events
@@ -106,7 +118,7 @@ class OutboxStore:
         max_backoff: float = 300.0,
     ) -> None:
         now = time.time()
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
             row = conn.execute(
                 "SELECT retry_count FROM outbox_events WHERE event_uuid = ?",
                 (event_uuid,),
@@ -133,7 +145,7 @@ class OutboxStore:
 
     def get_dead_letter_events(self) -> List[Dict[str, Any]]:
         """Return events marked as dead letters (failed with permanent rejection)."""
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT event_uuid, payload_json, retry_count, next_retry_at, last_error, created_at, delivered_at
@@ -148,7 +160,7 @@ class OutboxStore:
     def requeue_dead_letters(self) -> int:
         """Reset retry timer for dead letter events to enable reprocessing."""
         now = time.time()
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
             cursor = conn.execute(
                 """
                 UPDATE outbox_events
@@ -162,7 +174,7 @@ class OutboxStore:
 
     def get_pending(self, limit: int = 50) -> List[Dict[str, Any]]:
         now = time.time()
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT event_uuid, payload_json, retry_count, next_retry_at, last_error, created_at, delivered_at
@@ -176,7 +188,7 @@ class OutboxStore:
             return [dict(r) for r in rows]
 
     def get_event(self, event_uuid: str) -> Optional[Dict[str, Any]]:
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM outbox_events WHERE event_uuid = ?",
                 (event_uuid,),
@@ -184,7 +196,7 @@ class OutboxStore:
             return dict(row) if row else None
 
     def get_all_events(self, delivered: Optional[bool] = None) -> List[Dict[str, Any]]:
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             if delivered is True:
                 rows = conn.execute("SELECT * FROM outbox_events WHERE delivered_at IS NOT NULL ORDER BY created_at ASC;").fetchall()
             elif delivered is False:

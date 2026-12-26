@@ -71,3 +71,6 @@ deploy/
 .DS_Store
 Thumbs.db
 *:Zone.Identifier
+
+docs/copyright_submission/
+docs/QA/

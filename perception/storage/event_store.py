@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 import datetime
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple, Union
+import threading
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import cv2
 import numpy as np
 
@@ -38,16 +40,26 @@ class EventStore:
             self.snapshot_dir = Path(snapshot_dir)
         self.snapshot_dir.mkdir(parents=True, exist_ok=True)
         self.annotator = annotator or SnapshotAnnotator()
+        self._write_lock = threading.Lock()
 
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
         return conn
 
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._get_connection()) as conn:
+            with conn:
+                yield conn
+
     def _init_db(self):
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS violation_events (
@@ -97,7 +109,7 @@ class EventStore:
         event.created_at = created_at_iso
         extra_json = json.dumps(extra_details or {}, ensure_ascii=False)
 
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT OR REPLACE INTO violation_events (
@@ -188,7 +200,7 @@ class EventStore:
         """
         Marks an event as closed/resolved with end timestamp.
         """
-        with self._get_connection() as conn:
+        with self._write_lock, self._connect() as conn:
             cursor = conn.cursor()
             if duration_seconds is not None:
                 cursor.execute("""
@@ -206,7 +218,7 @@ class EventStore:
             return cursor.rowcount > 0
 
     def get_event_by_id(self, event_uuid: str) -> Optional[ViolationEvent]:
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM violation_events WHERE event_uuid = ?", (event_uuid,))
             row = cursor.fetchone()
@@ -247,7 +259,7 @@ class EventStore:
         query += " ORDER BY start_time DESC LIMIT ?"
         params.append(limit)
 
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(query, params)
             rows = cursor.fetchall()
@@ -273,7 +285,7 @@ class EventStore:
 
         where_sql = " AND ".join(where_clauses)
 
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             # Total events and avg duration
@@ -324,7 +336,7 @@ class EventStore:
         )
         params = (formatted_iso_date, clean_date, f"snapshots/{clean_date}/")
 
-        with self._get_connection() as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 f"SELECT violation_type, COUNT(*) FROM violation_events WHERE {where_sql} GROUP BY violation_type",

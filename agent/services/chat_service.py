@@ -36,6 +36,7 @@ from agent.tools.base import ToolContext
 logger = logging.getLogger(__name__)
 
 StageCallback = Callable[[ChatStreamStage, str | None, str | None], None]
+DeltaCallback = Callable[[str], None]
 
 
 def _sanitize_context_value(value: str | None, max_len: int = 128) -> str | None:
@@ -114,64 +115,76 @@ class ChatService:
         *,
         locale: SupportedLocale = DEFAULT_LOCALE,
         stage_callback: StageCallback | None = None,
+        delta_callback: DeltaCallback | None = None,
     ) -> ChatResponse:
         request_id = str(uuid4())
         page_context_text = format_page_context(request.page_context)
         request_time_context = format_request_time_context(timezone_name=self.display_timezone)
-        with self.database.session() as session:
-            memory = ConversationMemory(session, self.memory_ttl_hours, self.memory_recent_turns)
-            if self.memory_enabled:
+
+        # Short transaction 1: load conversation memory and release DB connection immediately.
+        context = ""
+        if self.memory_enabled:
+            with self.database.session() as session:
+                memory = ConversationMemory(session, self.memory_ttl_hours, self.memory_recent_turns)
                 memory.cleanup_expired()
-            context = memory.load_context(request.conversation_id) if self.memory_enabled else ""
-            if self.standards_on_demand:
-                standards_context = None
-                standard_citations: list[KnowledgeCitation] = []
-                standards_error = None
-            else:
-                if stage_callback is not None:
-                    stage_callback("retrieving_standards", None, None)
-                standards_context, standard_citations, standards_error = self._build_standards_context(
-                    request.question
-                )
-            extensions: dict[str, Any] = {
-                "standards_top_k": self.standards_top_k,
-                "display_timezone": self.display_timezone,
-            }
+                context = memory.load_context(request.conversation_id)
+
+        # Network / LLM / RAG execution runs completely outside any DB transaction.
+        if self.standards_on_demand:
+            standards_context = None
+            standard_citations: list[KnowledgeCitation] = []
+            standards_error = None
+        else:
             if stage_callback is not None:
-                extensions["stage_callback"] = stage_callback
-            tool_context = ToolContext(
-                repository=ViolationRepository(session),
-                knowledge_service=self.knowledge_service,
-                write_action_service=self.write_action_service,
-                learning_service=self.learning_service,
-                notification_service=self.notification_service,
-                conversation_id=request.conversation_id,
-                model=self.model,
-                extensions=extensions,
+                stage_callback("retrieving_standards", None, None)
+            standards_context, standard_citations, standards_error = self._build_standards_context(
+                request.question
             )
-            output = self._graph.invoke(
-                {
-                    "request_id": request_id,
-                    "question": request.question,
-                    "conversation_id": request.conversation_id,
-                    "response_locale": locale,
-                    "tool_results": [],
-                    "tool_trace": [],
-                    "evidence": [],
-                    "knowledge_citations": standard_citations,
-                    "memory_context": context,
-                    "page_context_text": page_context_text,
-                    "request_time_context": request_time_context,
-                    "standards_context": standards_context,
-                    "degraded": False,
-                },
-                config={"configurable": {"tool_context": tool_context}},
-            )
-            if standards_error:
-                output["degraded"] = True
-                output["error_code"] = output.get("error_code") or standards_error
-            if self.memory_enabled:
-                try:
+        extensions: dict[str, Any] = {
+            "standards_top_k": self.standards_top_k,
+            "display_timezone": self.display_timezone,
+        }
+        if stage_callback is not None:
+            extensions["stage_callback"] = stage_callback
+        if delta_callback is not None:
+            extensions["delta_callback"] = delta_callback
+        tool_context = ToolContext(
+            database=self.database,
+            knowledge_service=self.knowledge_service,
+            write_action_service=self.write_action_service,
+            learning_service=self.learning_service,
+            notification_service=self.notification_service,
+            conversation_id=request.conversation_id,
+            model=self.model,
+            extensions=extensions,
+        )
+        output = self._graph.invoke(
+            {
+                "request_id": request_id,
+                "question": request.question,
+                "conversation_id": request.conversation_id,
+                "response_locale": locale,
+                "tool_results": [],
+                "tool_trace": [],
+                "evidence": [],
+                "knowledge_citations": standard_citations,
+                "memory_context": context,
+                "page_context_text": page_context_text,
+                "request_time_context": request_time_context,
+                "standards_context": standards_context,
+                "degraded": False,
+            },
+            config={"configurable": {"tool_context": tool_context}},
+        )
+        if standards_error:
+            output["degraded"] = True
+            output["error_code"] = output.get("error_code") or standards_error
+
+        # Short transaction 2: persist conversation turn and release DB connection immediately.
+        if self.memory_enabled:
+            try:
+                with self.database.session() as session:
+                    memory = ConversationMemory(session, self.memory_ttl_hours, self.memory_recent_turns)
                     memory.persist(
                         request.conversation_id,
                         to_simplified_text(request.question),
@@ -180,9 +193,9 @@ class ChatService:
                         output.get("tool_trace", []),
                         output.get("knowledge_citations", []),
                     )
-                except Exception:
-                    output["degraded"] = True
-                    output["error_code"] = output.get("error_code") or "MEMORY_PERSIST_FAILED"
+            except Exception:
+                output["degraded"] = True
+                output["error_code"] = output.get("error_code") or "MEMORY_PERSIST_FAILED"
         report_previews, report_count = _report_previews(output.get("tool_results", []))
         training_previews, training_count = _training_previews(output.get("tool_results", []))
         response = ChatResponse(
@@ -221,12 +234,22 @@ class ChatService:
             )
             loop.call_soon_threadsafe(queue.put_nowait, event)
 
+        def emit_delta(delta: str) -> None:
+            if not delta:
+                return
+            event = localize_response(
+                ChatStreamEvent(stage="delta", delta=delta),
+                locale,
+            )
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+
         def run_sync() -> None:
             try:
                 response = self._run_chat_pipeline(
                     request,
                     locale=locale,
                     stage_callback=emit_stage,
+                    delta_callback=emit_delta,
                 )
                 loop.call_soon_threadsafe(
                     queue.put_nowait,

@@ -40,6 +40,8 @@ class Settings:
     llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: str = ""
     llm_timeout_seconds: float = 20.0
+    llm_reasoning_effort: str = ""
+    enable_background_workers: bool = True
     media_root: str = "./runs/media"
     app_base_path: str = ""
     learning_public_base_url: str = ""
@@ -131,6 +133,8 @@ class Settings:
             llm_base_url=os.getenv("AGENT_LLM_BASE_URL", "https://api.deepseek.com"),
             llm_api_key=os.getenv("AGENT_LLM_API_KEY", ""),
             llm_timeout_seconds=float(os.getenv("AGENT_LLM_TIMEOUT_SECONDS", "20")),
+            llm_reasoning_effort=os.getenv("AGENT_LLM_REASONING_EFFORT", "").strip(),
+            enable_background_workers=os.getenv("AGENT_ENABLE_BACKGROUND_WORKERS", "true").lower() == "true",
             database_url=os.getenv("AGENT_DATABASE_URL", ""),
             tool_max_calls=int(os.getenv("AGENT_TOOL_MAX_CALLS", str(DEFAULT_TOOL_MAX_CALLS))),
             internal_perception_token=os.getenv("INTERNAL_PERCEPTION_TOKEN", ""),
@@ -239,9 +243,9 @@ class Settings:
             raise RuntimeError(f"AGENT_TOOL_MAX_CALLS must be between {MIN_TOOL_CALLS} and {MAX_TOOL_CALLS}")
         from agent.llm.factory import supported_providers
         if self.llm_provider not in supported_providers():
-            raise RuntimeError("AGENT_LLM_PROVIDER must be fake or deepseek")
-        if self.llm_provider == "deepseek" and not self.llm_api_key:
-            raise RuntimeError("AGENT_LLM_API_KEY must be configured for DeepSeek")
+            raise RuntimeError(f"AGENT_LLM_PROVIDER must be one of {sorted(supported_providers())}")
+        if self.llm_provider in {"deepseek", "openai_compatible"} and not self.llm_api_key:
+            raise RuntimeError(f"AGENT_LLM_API_KEY must be configured for {self.llm_provider}")
         if self.llm_timeout_seconds <= 0:
             raise RuntimeError("AGENT_LLM_TIMEOUT_SECONDS must be positive")
         if self.cv_control_timeout_seconds <= 0:

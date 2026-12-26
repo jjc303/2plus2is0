@@ -1,16 +1,17 @@
 """Redis Streams message queue and Pub/Sub realtime broadcast adapters."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 from uuid import uuid4
 
-from agent.infra.ports import EventStreamPort, RealtimeBroadcastPort
+from agent.infra.ports import AsyncRealtimeBroadcastPort, EventStreamPort, RealtimeBroadcastPort
 from agent.infra.redis_client import KeyBuilder
 
 logger = logging.getLogger(__name__)
@@ -209,13 +210,43 @@ class RedisEventStreamAdapter(EventStreamPort):
             self._consumer_thread.join(timeout=1.0 if wait else 0.1)
 
 
-class InMemoryBroadcastAdapter(RealtimeBroadcastPort):
-    """In-memory pub/sub broadcast adapter for local standalone operation."""
+def _enqueue_async_nowait(
+    q: asyncio.Queue[dict[str, Any] | None],
+    item: dict[str, Any] | None,
+) -> None:
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+class InMemoryBroadcastAdapter(RealtimeBroadcastPort, AsyncRealtimeBroadcastPort):
+    """In-memory pub/sub broadcast adapter supporting sync and async fan-out."""
 
     def __init__(self) -> None:
         self._subscribers: set[queue.Queue[dict[str, Any] | None]] = set()
+        self._async_subscribers: set[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]
+        ] = set()
         self._lock = threading.Lock()
         self._stopped = False
+
+    def publish_message(self, msg: dict[str, Any]) -> int:
+        with self._lock:
+            sync_subs = list(self._subscribers)
+            async_subs = list(self._async_subscribers)
+        for q in sync_subs:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                pass
+        for loop, aq in async_subs:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(_enqueue_async_nowait, aq, msg)
+                except RuntimeError:
+                    pass
+        return len(sync_subs) + len(async_subs)
 
     def publish(self, event_type: str, payload: dict[str, Any]) -> int:
         msg = {
@@ -223,13 +254,7 @@ class InMemoryBroadcastAdapter(RealtimeBroadcastPort):
             "data": payload,
             "published_at_utc": time.time(),
         }
-        with self._lock:
-            for q in list(self._subscribers):
-                try:
-                    q.put_nowait(msg)
-                except queue.Full:
-                    pass
-            return len(self._subscribers)
+        return self.publish_message(msg)
 
     def subscribe(self) -> Iterator[dict[str, Any] | None]:
         q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=100)
@@ -249,26 +274,127 @@ class InMemoryBroadcastAdapter(RealtimeBroadcastPort):
             with self._lock:
                 self._subscribers.discard(q)
 
+    async def subscribe_async(self) -> AsyncIterator[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=100)
+        entry = (loop, q)
+        with self._lock:
+            if self._stopped:
+                return
+            self._async_subscribers.add(entry)
+        try:
+            while not self._stopped:
+                item = await q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            with self._lock:
+                self._async_subscribers.discard(entry)
+
     def shutdown(self) -> None:
         self._stopped = True
         with self._lock:
-            for q in list(self._subscribers):
-                try:
-                    q.put_nowait(None)  # Signal termination
-                except Exception:
-                    pass
+            sync_subs = list(self._subscribers)
+            async_subs = list(self._async_subscribers)
             self._subscribers.clear()
+            self._async_subscribers.clear()
+        for q in sync_subs:
+            try:
+                q.put_nowait(None)  # Signal termination
+            except Exception:
+                pass
+        for loop, aq in async_subs:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(_enqueue_async_nowait, aq, None)
+                except RuntimeError:
+                    pass
 
 
-class RedisPubSubBroadcastAdapter(RealtimeBroadcastPort):
-    """Redis Pub/Sub adapter broadcasting real-time events to connected clients."""
+class RedisPubSubBroadcastAdapter(RealtimeBroadcastPort, AsyncRealtimeBroadcastPort):
+    """Redis Pub/Sub adapter using a single shared subscriber connection with in-process fan-out.
 
-    def __init__(self, client: Any, keys: KeyBuilder, channel_name: str = "pubsub:realtime_events") -> None:
+    Avoids opening one Redis TCP connection per SSE client (LSP-consistent with InMemoryBroadcastAdapter).
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        keys: KeyBuilder,
+        channel_name: str = "pubsub:realtime_events",
+        *,
+        reconnect_base_delay: float = 0.5,
+        reconnect_max_delay: float = 5.0,
+    ) -> None:
         self.client = client
         self.keys = keys
         self.channel = self.keys.pubsub_channel(channel_name)
         self._fallback = InMemoryBroadcastAdapter()
         self._stop_event = threading.Event()
+        self._listener_lock = threading.Lock()
+        self._listener_thread: threading.Thread | None = None
+        self._listener_active = False
+        self._reconnect_base_delay = max(0.01, float(reconnect_base_delay))
+        self._reconnect_max_delay = max(self._reconnect_base_delay, float(reconnect_max_delay))
+
+    def _ensure_listener_started(self) -> None:
+        if self._stop_event.is_set():
+            return
+        with self._listener_lock:
+            if self._listener_thread is not None and self._listener_thread.is_alive():
+                return
+            ready = threading.Event()
+
+            def _listen_loop() -> None:
+                backoff = self._reconnect_base_delay
+                while not self._stop_event.is_set():
+                    pubsub = None
+                    try:
+                        pubsub = self.client.pubsub()
+                        pubsub.subscribe(self.channel)
+                        self._listener_active = True
+                        backoff = self._reconnect_base_delay
+                        ready.set()
+                        while not self._stop_event.is_set():
+                            message = pubsub.get_message(ignore_subscribe_messages=True, timeout=0.2)
+                            if message and message.get("type") == "message":
+                                raw_data = message.get("data")
+                                if raw_data:
+                                    try:
+                                        parsed = json.loads(raw_data)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if isinstance(parsed, dict):
+                                        self._fallback.publish_message(parsed)
+                    except Exception as exc:
+                        if not self._stop_event.is_set():
+                            logger.warning(
+                                "Redis Pub/Sub listener error on %s, retrying in %.2fs (in-process fallback active): %s",
+                                self.channel,
+                                backoff,
+                                exc,
+                            )
+                    finally:
+                        self._listener_active = False
+                        ready.set()
+                        if pubsub is not None:
+                            try:
+                                pubsub.unsubscribe(self.channel)
+                                pubsub.close()
+                            except Exception:
+                                pass
+                    if not self._stop_event.is_set():
+                        self._stop_event.wait(backoff)
+                        backoff = min(self._reconnect_max_delay, backoff * 2.0)
+
+            self._listener_thread = threading.Thread(
+                target=_listen_loop,
+                name=f"redis-pubsub-{self.channel}",
+                daemon=True,
+            )
+            self._listener_thread.start()
+        ready.wait(timeout=1.0)
 
     def publish(self, event_type: str, payload: dict[str, Any]) -> int:
         msg = {
@@ -277,45 +403,28 @@ class RedisPubSubBroadcastAdapter(RealtimeBroadcastPort):
             "published_at_utc": time.time(),
         }
         encoded = json.dumps(msg, ensure_ascii=False)
-        self._fallback.publish(event_type, payload)
         try:
-            return int(self.client.publish(self.channel, encoded))
+            count = int(self.client.publish(self.channel, encoded))
+            if not self._listener_active:
+                self._fallback.publish_message(msg)
+            return count
         except Exception as exc:
             logger.warning("Redis pubsub publish failed for %s: %s", self.channel, exc)
-            return 0
+            return self._fallback.publish_message(msg)
 
     def subscribe(self) -> Iterator[dict[str, Any] | None]:
-        pubsub = None
-        try:
-            pubsub = self.client.pubsub()
-            pubsub.subscribe(self.channel)
-        except Exception as exc:
-            logger.warning("Failed to subscribe to Redis channel %s, falling back: %s", self.channel, exc)
-            yield from self._fallback.subscribe()
-            return
+        self._ensure_listener_started()
+        yield from self._fallback.subscribe()
 
-        try:
-            while not self._stop_event.is_set():
-                try:
-                    message = pubsub.get_message(ignore_subscribe_messages=True, timeout=0.2)
-                    if message and message.get("type") == "message":
-                        raw_data = message.get("data")
-                        if raw_data:
-                            yield json.loads(raw_data)
-                    else:
-                        yield None
-                except Exception as exc:
-                    logger.warning("Error reading from Redis Pub/Sub, falling back to in-memory: %s", exc)
-                    yield from self._fallback.subscribe()
-                    break
-        finally:
-            if pubsub is not None:
-                try:
-                    pubsub.unsubscribe(self.channel)
-                    pubsub.close()
-                except Exception:
-                    pass
+    async def subscribe_async(self) -> AsyncIterator[dict[str, Any]]:
+        await asyncio.to_thread(self._ensure_listener_started)
+        async for item in self._fallback.subscribe_async():
+            yield item
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        self._listener_active = False
         self._fallback.shutdown()
+        thread = self._listener_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)

@@ -7,7 +7,6 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from time import monotonic
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -30,6 +29,7 @@ from agent.db.models import SafetyReportModel, TrainingSubmissionModel, Training
 from agent.domain.standards_guard import guard_standard_references as _guard_standard_references
 from agent.domain.violation_catalog import VIOLATION_RETRIEVAL_TERMS
 from agent.i18n import to_simplified_text
+from agent.infra.cache import InMemoryCacheAdapter
 from agent.llm.protocol import ChatModelPort
 from agent.notifications.protocol import LearningNotificationPort
 from agent.prompts import load_prompt
@@ -96,9 +96,8 @@ class LearningService:
         self.insights_ttl_seconds = insights_ttl_seconds
         self.notification_service = notification_service
         self.report_source_label = report_source_label
-        self.cache = cache
+        self.cache = cache if cache is not None else InMemoryCacheAdapter(default_ttl_seconds=max(0, insights_ttl_seconds))
         self._insights_lock = Lock()
-        self._insights_cache: tuple[tuple, float, dict] | None = None
 
     def create_report(self, request: ReportCreate) -> ReportResponse:
         with self.database.session() as session:
@@ -210,22 +209,21 @@ class LearningService:
         main_risks = overview["main_risks"]
         week_start = datetime.fromisoformat(overview["period_start_utc"])
         risk_codes = tuple(sorted(risk["code"] for risk in main_risks))
-        key = (overview["period_start_utc"], risk_codes)
         cache_key = f"insights:{overview['period_start_utc']}:{','.join(risk_codes)}"
 
-        if not refresh and self.cache is not None:
+        if not refresh and self.insights_ttl_seconds > 0:
             cached_val = self.cache.get_json("learning", cache_key)
             if cached_val is not None:
                 return cached_val
 
         with self._insights_lock:
-            cached = self._insights_cache
-            if not refresh and cached and cached[0] == key and cached[1] > monotonic():
-                return cached[2]
+            if not refresh and self.insights_ttl_seconds > 0:
+                cached_val = self.cache.get_json("learning", cache_key)
+                if cached_val is not None:
+                    return cached_val
             result = self._generate_weekly_insights(main_risks, week_start)
             ttl_seconds = self.insights_ttl_seconds if result["advice"] or not main_risks else min(60, self.insights_ttl_seconds)
-            self._insights_cache = (key, monotonic() + ttl_seconds, result)
-            if self.cache is not None:
+            if ttl_seconds > 0:
                 self.cache.set_json("learning", cache_key, result, ttl_seconds=ttl_seconds)
             return result
 

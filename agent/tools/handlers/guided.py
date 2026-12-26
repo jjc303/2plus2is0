@@ -8,7 +8,8 @@ from agent.tools.base import AgentTool, Capability, ToolContext, ToolOutcome
 
 
 def _list_rectification_targets(_decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
-    events = ctx.repository.query_events(ViolationQuery(status=EventStatus.ACTIVE, limit=8))
+    with ctx.violation_repository() as repo:
+        events = repo.query_events(ViolationQuery(status=EventStatus.ACTIVE, limit=8))
     options = [
         GuidedSelectionOption(
             option_id=event.event_uuid,
@@ -37,7 +38,8 @@ def _list_rectification_targets(_decision: ToolDecision, ctx: ToolContext) -> To
 def _list_monitoring_targets(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
     action = decision.selection_action
     assert action is not None
-    cameras = ctx.repository.list_managed_cameras()
+    with ctx.violation_repository() as repo:
+        cameras = repo.list_managed_cameras()
     verb = "停止" if action == "stop" else "启动"
     selection = GuidedSelection(
         kind="CAMERA_TARGET",

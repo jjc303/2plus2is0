@@ -8,7 +8,7 @@
 ## 1. 核心专栏与文档索引
 
 - **[迁移成果与系统全功能使用指南 (Migration)](./migration/README.md)** ⭐️
-  - [系统功能与使用完整指南 (SYSTEM_FEATURES_AND_USAGE_GUIDE.md)](./migration/SYSTEM_FEATURES_AND_USAGE_GUIDE.md)：一站式汇总系统三层架构、CV 感知层 8 大核心功能、Agent 智能体 4 大核心模块、CLI / GUI / FastAPI 操作命令以及 52 项自动化测试验收标准。
+  - [系统功能与使用完整指南 (SYSTEM_FEATURES_AND_USAGE_GUIDE.md)](./migration/SYSTEM_FEATURES_AND_USAGE_GUIDE.md)：一站式汇总系统三层架构、CV 感知层 8 大核心功能、Agent 智能体 4 大核心模块、CLI / Web 控制台 / FastAPI 操作命令以及自动化测试验收标准。
 
 - [安全感知子系统 (Perception)](./perception/README.md)
   - [系统当前进展报告 (PROGRESS.md)](./perception/PROGRESS.md)：最新 v5.0 版本，涵盖阶段 0~4 全生命周期无头调度、心跳轮询、状态上报与测试分类。

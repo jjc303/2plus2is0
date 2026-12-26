@@ -53,15 +53,15 @@
 | 领域 | 核心技术与版本约束 | 在项目中的具体用途与落点 |
 | --- | --- | --- |
 | **后端 Web 框架** | Python 3.10+、FastAPI (`>=0.115,<1`)、Uvicorn (`>=0.30,<1`)、Pydantic (`>=2.5.0`)、`python-multipart` | `agent/main.py` 与 `perception/control_api.py` 均为 FastAPI 工厂应用；Pydantic v2 负责全链路请求/响应与内部契约校验（`agent/contracts/`、`perception/schemas/`） |
-| **关系数据库与迁移** | SQLAlchemy (`>=2.0,<2.2`)、PyMySQL (`>=1.1,<2`)、Alembic (`>=1.13,<2`)、MySQL 8 / SQLite | MySQL 8 作为生产唯一业务主存（SQLite 用于本地/测试/评委单机运行与 CV Outbox）；`agent/db/base.py` 与 `agent/db/models.py` 定义 17 张核心 ORM 表 |
-| **缓存、锁与消息中间件** | Redis 6+ (`redis >=5.0,<9.0`) + 进程内内存降级实现 | `agent/infra/` 实现分层缓存（$O(1)$ 命名空间版本失效）、Lua 原子分布式锁 + 后台 Watchdog 自动续期、Redis Streams 消费者组削峰（`XREADGROUP` / `XAUTOCLAIM`）、Redis Pub/Sub 广播 |
-| **实时推送协议** | Server-Sent Events (SSE) (`text/event-stream`) | `GET /api/v1/safety/events/stream`（监控大屏与告警秒级直推）与 `POST /api/v1/agent/chat/stream`（Agent 推理/工具阶段进度流）；前端 `EventSource` 原生重连 |
-| **Agent 编排与 LLM** | LangGraph (`>=0.2,<2`)、LangChain (`>=0.3,<2`)、`langchain-openai` (`>=0.3,<2`)、`openai` (`>=1,<3`) | `agent/graph/chat_graph.py` 与 `safety_graph.py` 构建有界 `StateGraph`；`DeepSeekChatModel` 通过 `ChatOpenAI` JSON Mode 对接 DeepSeek API，支持 `FakeChatModel` 离线桩 |
+| **关系数据库与迁移** | SQLAlchemy (`>=2.0,<2.2`)、PyMySQL (`>=1.1,<2`)、Alembic (`>=1.13,<2`)、MySQL 8 / SQLite | MySQL 8 作为生产唯一业务主存（显式配置 `pool_size=10`/`max_overflow=20`/`pool_timeout=30`/`pool_recycle=1800`，`ChatService` 采用短事务拆离 LLM/RAG 耗时）；SQLite 用于单机运行及 CV 本地 `EventStore`/`OutboxStore`（开启 WAL 模式与 `closing` 确定性连接关闭）；`agent/db/models.py` 定义 17 张核心 ORM 表 |
+| **缓存、锁与消息中间件** | Redis 6+ (`redis >=5.0,<9.0`) + 进程内内存降级实现 | `agent/infra/` 实现分层缓存（$O(1)$ 命名空间版本失效）、Lua 原子分布式锁 + 后台 Watchdog 自动续期、Redis Streams 消费者组削峰（`XREADGROUP` / `XAUTOCLAIM`）、单连接后台监听 + 指数退避自动重连 + 进程内异步扇出的 Redis Pub/Sub 广播；支持 `AGENT_ENABLE_BACKGROUND_WORKERS` 控制多 Worker 后台任务启停 |
+| **实时推送协议** | Server-Sent Events (SSE) (`text/event-stream`) | `GET /api/v1/safety/events/stream`（基于 `AsyncRealtimeBroadcastPort.subscribe_async()` 原生异步推送，无轮询风暴，长连接保活不断流）与 `POST /api/v1/agent/chat/stream`（阶段进度 + Token 级 `delta` 真流式推送 + 最终 `completed` 原子定稿）；前端 `EventSource` 原生重连 |
+| **Agent 编排与 LLM** | LangGraph (`>=0.2,<2`)、LangChain (`>=0.3,<2`)、`langchain-openai` (`>=0.3,<2`)、`openai` (`>=1,<3`) | `agent/graph/chat_graph.py` 与 `safety_graph.py` 构建有界 `StateGraph`；`DeepSeekChatModel` 通过 `ChatOpenAI` 实现 `ChatModelPort` 与可选 `StreamingChatModelPort`，同时支持 `deepseek`、`openai_compatible`（可选 `AGENT_LLM_REASONING_EFFORT`）与 `fake` 离线桩 |
 | **RAG 与文档解析** | ChromaDB (`>=0.5,<1`)、阿里云百炼 DashScope `text-embedding-v4`、`sentence-transformers` (`>=3,<4`)、`pypdf` (`>=5,<6`)、`python-docx` (`>=1.1,<2`) | `agent/rag/manager.py` 与 `chroma_adapter.py` 维护事故报告与工程规范（`standards`）双向量集合；支持 `dashscope`、`openai_compatible`、`sentence_transformers`（如 `bge-small-zh-v1.5`）三种嵌入提供方 |
 | **安全与凭据保护** | `cryptography` (`Fernet` 对称加密)、HMAC-SHA256、`secrets` | `CameraManagementService` 加密存储摄像头流地址与 CV 节点 Token；`FeishuWebhookClient` 计算飞书自定义机器人签名；内部接口使用 Bearer Token 鉴权 |
 | **文档导出与二维码** | Jinja2 (`>=3.1,<4`)、WeasyPrint (`>=62,<70`)、ReportLab (`>=4,<5`)、qrcode[pil] (`>=7,<9`) | `agent/services/report_pdf.py` 按运行平台自动路由 WeasyPrint（Linux）或 ReportLab（Windows）生成 PDF 报告；`training_qr.py` 生成工人培训二维码 |
 | **简繁中文国际化 (后端)** | `zhconv` (`>=1.4,<2`) + 正则片段保护 | `agent/i18n/` 在检索入口归一化为简体，在接口出口通过只读投影转换为 `zh-HK` 繁体，跳过 ID/枚举/代码/URL |
-| **CV 推理与视觉算法** | PyTorch (`>=2.0.0`)、TorchVision (`>=0.15.0`)、Ultralytics (`>=8.3,<9`)、OpenCV (`>=4.8.0`)、NumPy (`>=1.24.0`)、SciPy (`>=1.11.0`) | `LegacyYOLOv5Adapter` 封装 YOLOv5 v2.x 安全帽/人头/人员检测；纯 Python+NumPy+SciPy (`linear_sum_assignment`) 实现 `BYTETracker`；ResNet18 实现跨摄像头 ReID 特征提取；OpenCV 处理解码、几何叠加与 MJPEG 编码 |
+| **CV 推理与视觉算法** | PyTorch (`>=2.0.0`)、TorchVision (`>=0.15.0`)、Ultralytics (`>=8.3,<9`)、OpenCV (`>=4.8.0`)、NumPy (`>=1.24.0`)、SciPy (`>=1.11.0`) | `ThreadSafeDetector` 线程安全装饰器保护多路共享推理，支持 `CV_DETECTOR_BACKEND=legacy_yolov5\|ultralytics` 切换；`LegacyYOLOv5Adapter` 直接解析 `torch.device` 避免污染 `CUDA_VISIBLE_DEVICES`；纯 Python+NumPy+SciPy 实现 `BYTETracker`；确定性 512 维 ResNet18（支持 `weights_path`）与线程安全 `CrossCameraMatcher` 实现跨摄像头 ReID；OpenCV + `async def` 预览流处理解码、几何叠加与 MJPEG 编码 |
 | **前端核心框架** | Vue 3 (`^3.5.42`)、TypeScript (`~6.0.2`)、Vite (`^8.3.0`)、`vue-tsc` (`^3.3.11`) | `<script setup lang="ts">` 组合式 API 架构，全量静态类型检查与 Vite 构建打包 |
 | **前端状态、路由与生态** | Pinia (`^4.0.3`)、Vue Router (`^5.3.1`)、`vue-i18n` (`^11.4.21`)、`@vueuse/core` (`^15.0.0`)、Axios (`^1.20.0`) | `useRealtimeStore`、`useCopilotStore`、`useLocaleStore`、`useDictionariesStore` 管理全局状态与多标签页语言同步；Axios 注入 `Accept-Language` 与全局错误拦截 |
 | **前端 UI、图表与画布** | Element Plus (`^2.14.6`)、Apache ECharts (`^6.1.0`) + `vue-echarts` (`^8.3.0`)、Konva (`^10.7.0`) + `vue-konva` (`^4.0.1`)、HTML5 Canvas、`markdown-it` (`^15.0.2`)、Lucide Icons | 异步按需注册 ECharts 渲染大屏态势图；`useZoneCanvas` 实现 DPR 自适应、原始帧坐标双向反算与多边形顶点拖拽；`markdown-it` 渲染 Copilot 富文本回答 |
@@ -88,10 +88,10 @@
 高层业务逻辑（Services、Graph、Composables）绝不直接依赖底层具体技术实现（Redis、Chroma、DeepSeek、Element Plus、Axios），而是依赖 `Protocol` 或 TypeScript `interface` 抽象端口：
 
 - **后端基础设施端口**（[ports.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/ports.py)）：
-  - 使用 `@runtime_checkable class ...(Protocol)` 将基础设施细分为 5 个正交端口（满足 ISP 接口隔离原则）：`CachePort`、`ThrottlePort`、`DistributedLockPort`（返回 `LockHandle` 上下文句柄）、`EventStreamPort`、`RealtimeBroadcastPort`。
+  - 使用 `@runtime_checkable class ...(Protocol)` 将基础设施细分为 5 个正交端口及 1 个异步子协议（满足 ISP 接口隔离原则）：`CachePort`、`ThrottlePort`、`DistributedLockPort`（返回 `LockHandle` 上下文句柄）、`EventStreamPort`、`RealtimeBroadcastPort` 与可选 `AsyncRealtimeBroadcastPort`（`subscribe_async()`）。
   - 对应两套可完全互换的适配器族：Redis 生产适配器（`RedisCacheAdapter`、`RedisThrottleAdapter`、`RedisDistributedLockAdapter`、`RedisEventStreamAdapter`、`RedisPubSubBroadcastAdapter`）与纯内存适配器（`InMemoryCacheAdapter`、`InMemoryThrottleAdapter`、`InMemoryDistributedLockAdapter`、`DirectEventStreamAdapter`、`InMemoryBroadcastAdapter`）。
 - **后端领域端口**：
-  - LLM 端口：`ChatModelPort`（[protocol.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/llm/protocol.py)），隔离 `DeepSeekChatModel` 与 `FakeChatModel`。
+  - LLM 端口：`ChatModelPort` 与可选 ISP 扩展 `StreamingChatModelPort`（`respond_stream`，[protocol.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/llm/protocol.py)），隔离 `DeepSeekChatModel` 与 `FakeChatModel`。
   - RAG 检索端口：`KnowledgeRetrieverPort`（[chroma_adapter.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/rag/chroma_adapter.py)）。
   - 文本简繁转换端口：`TextConverterPort`（[converter.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/i18n/converter.py)）。
   - 通知细分端口（[protocol.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/notifications/protocol.py)）：`ViolationNotificationPort`、`RectificationNotificationPort`、`LearningNotificationPort`、`BriefingNotificationPort` 组合成 `NotificationPort`，外加可选的 `FlushableNotificationPort` 与 `WebhookTransport` 传输端口。
@@ -113,7 +113,7 @@
 
 系统多处采用“元数据规格 + 注册表字典 + 工厂构建”实现开闭原则（新增能力无需修改调度核心）：
 
-1. **LLM 提供方注册表**（[factory.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/llm/factory.py)）：`_PROVIDERS` 映射 `"fake"` 与 `"deepseek"`，暴露 `register_chat_model_provider()` 动态扩展新模型。
+1. **LLM 提供方注册表**（[factory.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/llm/factory.py)）：`_PROVIDERS` 映射 `"fake"`、`"deepseek"` 与 `"openai_compatible"`，暴露 `register_chat_model_provider()` 动态扩展新模型。
 2. **通知渠道注册表**（[registry.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/notifications/registry.py)）：`_NOTIFICATION_PROVIDERS` 映射 `"feishu"` 构建函数，暴露 `register_notification_provider()` 注册企业微信/钉钉等渠道，并由 `create_notification_service()` 自动封装为单渠道或 `CompositeNotificationService`。
 3. **RAG 嵌入模型注册表**（[chroma_adapter.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/rag/chroma_adapter.py)）：`_EMBEDDING_PROVIDERS` 以 `EmbeddingProviderSpec` 数据类统一封装 `build_function`、`default_collection` 与 `validator`，支持 `dashscope`、`sentence_transformers`、`openai_compatible` 及运行时扩展。
 4. **Agent 工具目录注册表**（[catalog.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/tools/catalog.py) & [base.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/tools/base.py)）：
@@ -124,8 +124,8 @@
 
 ### 2.4 适配器模式 (Adapter Pattern)
 
-- **旧版模型无缝适配**：`LegacyYOLOv5Adapter(BaseDetector)`（[legacy_yolo_adapter.py](file:///home/jjc/projects/python/civil_engineering_agent/perception/detectors/legacy_yolo_adapter.py)）将历史 YOLOv5 v2.x 权重反序列化所需的 `yolov5_legacy` 路径注入、PyTorch 2.6 `weights_only=False` 兼容、Letterbox 预处理与 NMS 后处理封装为统一的 `BaseDetector.detect() -> DetectionResult` 接口，零侵入适配旧模型。
-- **大模型与结构化重试适配**：`DeepSeekChatModel(ChatModelPort)`（[deepseek_adapter.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/llm/deepseek_adapter.py)）将 LangChain `ChatOpenAI` 封装为领域友好的 `decide` / `respond` / `generate_structured` 三方法接口，并在 `decide()` 中内置 2 次自纠正循环：若模型输出未通过 `ToolDecision.model_validate`，仅将安全校验报错回传模型重试一次，绝不执行未校验计划。
+- **旧版模型无缝适配与线程安全装饰**：`LegacyYOLOv5Adapter(BaseDetector)`（[legacy_yolo_adapter.py](file:///home/jjc/projects/python/civil_engineering_agent/perception/detectors/legacy_yolo_adapter.py)）将历史 YOLOv5 v2.x 权重反序列化所需的 `yolov5_legacy` 路径注入、PyTorch 2.6 `weights_only=False` 兼容、无全局副作用的 `_resolve_torch_device`（避免篡改 `CUDA_VISIBLE_DEVICES`）、Letterbox 预处理与 NMS 后处理封装为统一的 `BaseDetector.detect() -> DetectionResult` 接口；[base.py](file:///home/jjc/projects/python/civil_engineering_agent/perception/detectors/base.py) 提供 `ThreadSafeDetector(BaseDetector)` 装饰器串行化多摄像头并发推理调用。
+- **大模型与流式/结构化重试适配**：`DeepSeekChatModel(ChatModelPort, StreamingChatModelPort)`（[deepseek_adapter.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/llm/deepseek_adapter.py)）将 LangChain `ChatOpenAI` 封装为领域友好的 `decide` / `respond` / `respond_stream` / `generate_structured` 接口（可选注入 `reasoning_effort` 以兼容新一代推理模型），并在 `decide()` 中内置 2 次自纠正循环：若模型输出未通过 `ToolDecision.model_validate`，仅将安全校验报错回传模型重试一次，绝不执行未校验计划。
 - **简繁转换保护适配**：`ZhconvTextConverter(TextConverterPort)`（[converter.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/i18n/converter.py)）适配 `zhconv`，通过正则 `_PROTECTED_SEGMENT_RE` 切分保护 Markdown 代码块（```` ```...``` ````）、行内代码与 `http(s)://` URL 不被字形转换破坏。
 - **Webhook 传输适配**：`HttpxWebhookTransport` 与 `CallableWebhookTransport`（[feishu_transport.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/notifications/feishu_transport.py)）将实际 HTTP 发送与测试桩函数统一到 `WebhookTransport.post_json` 协议下。
 
@@ -182,14 +182,16 @@
 
 ### 2.10 Fail-Open 降级包装、$O(1)$ 版本化缓存与 Watchdog 分布式锁
 
-- **Fail-Open 装饰降级**（[cache.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/cache.py) & [distributed_lock.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/distributed_lock.py) & [messaging.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/messaging.py)）：所有 `Redis*Adapter` 内部组合一个对应的 `InMemory*` / `Direct*` 实例作为 `_fallback`；任何 Redis 网络异常或超时都会被捕获、记告警日志并立即透明降级，保证主业务不断链。
+- **Fail-Open 装饰降级与 Pub/Sub 单连接重连**（[cache.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/cache.py) & [distributed_lock.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/distributed_lock.py) & [messaging.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/infra/messaging.py)）：所有 `Redis*Adapter` 内部组合一个对应的 `InMemory*` / `Direct*` 实例作为 `_fallback`；任何 Redis 网络异常或超时都会被捕获、记告警日志并立即透明降级，保证主业务不断链。其中 `RedisPubSubBroadcastAdapter` 仅维护单条后台 Redis Pub/Sub 连接并向进程内 `asyncio.Queue` 订阅者扇出，断线时保持本地降级并通过指数退避（0.5s→5s）自动重连，避免“1 SSE 客户端 = 1 条 Redis 连接”与断线永久失联。
+- **统一缓存接口**：`LearningService` 等应用服务统一通过注入的 `CachePort`（未传入时默认回退 `InMemoryCacheAdapter`）读写短期缓存，不再维护绕过 `CachePort` 的孤立进程内字典。
 - **$O(1)$ 命名空间版本化缓存失效**：`RedisCacheAdapter` 为每个命名空间维护独立版本号键（如 `stats`），写入时拼接 `v{ver}:{key}`，失效时仅执行一次 `INCR`，旧键依靠 TTL 自然过期，彻底避免 `KEYS *` 阻塞 Redis 主线程。
 - **Watchdog 自动续期分布式锁**：`RedisDistributedLockAdapter` 使用 `SET key token PX ttl_ms NX` 加锁，若开启 `watchdog=True`，`RedisLockHandle` 启动守护线程按 `ttl_ms * watchdog_interval_ratio`（默认 0.33）周期执行 Lua 脚本 `_RENEW_LUA` 仅在 Token 匹配时续期；释放时执行 `_UNLOCK_LUA` 原子比对删锁，防止长任务锁超时误删他人锁。
 
 ### 2.11 仓储模式与工作单元 (Repository & Unit of Work)
 
-- `Database.session()`（[base.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/db/base.py)）以 Python `@contextmanager` 实现工作单元：自动 `commit()`、异常自动 `rollback()` 并确保 `close()`，同时兼容 SQLite `:memory:` `StaticPool` 与 MySQL `pool_pre_ping`。
-- 6 个领域 Repository（`ViolationRepository`、`CameraConfigRepository`、`CameraManagementRepository`、`KnowledgeRepository`、`LearningRepository`、`RectificationTaskRepository`）封装所有 ORM 查询、分页与 DTO 映射，Service 层专注跨资源事务编排与外部调用。
+- `Database.session()`（[base.py](file:///home/jjc/projects/python/civil_engineering_agent/agent/db/base.py)）以 Python `@contextmanager` 实现工作单元：自动 `commit()`、异常自动 `rollback()` 并确保 `close()`，同时兼容 SQLite `:memory:` `StaticPool` 与 MySQL `pool_pre_ping` 及显式连接池参数（`pool_size=10`、`max_overflow=20`、`pool_timeout=30`、`pool_recycle=1800`）。
+- **短事务与零长占连接**：`ChatService._run_chat_pipeline()` 将单轮对话拆分为“短事务读记忆 → 无 DB 会话占用的 RAG + LLM 图编排 → 短事务写记忆”；只读工具通过 `ToolContext.violation_repository()` 按需开启毫秒级短会话，彻底避免慢 LLM 调用耗尽数据库连接池。
+- 6 个领域 Repository（`ViolationRepository`、`CameraConfigRepository`、`CameraManagementRepository`、`KnowledgeRepository`、`LearningRepository`、`RectificationTaskRepository`）封装所有 ORM 查询、分页与 DTO 映射，Service 层专注跨资源事务编排与外部调用（如 `CameraManagementService` 内部封装凭据解密与共享 `httpx.AsyncClient` 异步预览流代理，不在路由层穿透私有方法）。
 
 ### 2.12 出参投影与规范化存储模式 (Presenter & Canonical Storage for i18n)
 
@@ -399,6 +401,14 @@ classDiagram
         +respond(question, results, memory_context, tool_catalog, capability_status, response_locale) str
         +generate_structured(instruction, context, response_locale) dict
     }
+    class StreamingChatModelPort {
+        <<interface>>
+        +respond_stream(question, results, memory_context, ...) Iterator~str~
+    }
+    class AsyncRealtimeBroadcastPort {
+        <<interface>>
+        +subscribe_async() AsyncIterator~dict~
+    }
     class DeepSeekChatModel
     class FakeChatModel
 
@@ -432,6 +442,7 @@ classDiagram
     CompositeNotificationService o-- NotificationPort : broadcasts
     FeishuNotificationService --> WebhookTransport
     ChatModelPort <|.. DeepSeekChatModel
+    StreamingChatModelPort <|.. DeepSeekChatModel
     ChatModelPort <|.. FakeChatModel
     ToolCatalog o-- AgentTool
 ```
@@ -480,7 +491,14 @@ classDiagram
         +load_model(weights_path, device)*
         +detect(image, conf_threshold, iou_threshold)* DetectionResult
     }
+    class ThreadSafeDetector {
+        -_inner: BaseDetector
+        -_lock: Lock
+        +load_model(weights_path, device)
+        +detect(image, conf_threshold, iou_threshold) DetectionResult
+    }
     class LegacyYOLOv5Adapter
+    class UltralyticsDetector
     class MockDetector
 
     class BYTETracker {
@@ -551,7 +569,10 @@ classDiagram
     WorkerSafetyMonitor "1" o-- "*" PersonZoneTracker
     WorkerSafetyMonitor "1" o-- "*" HelmetComplianceTracker
     WorkerSafetyMonitor "1" o-- "*" SafetyRulePlugin
+    BaseDetector <|-- ThreadSafeDetector
+    ThreadSafeDetector o-- BaseDetector : wraps
     BaseDetector <|-- LegacyYOLOv5Adapter
+    BaseDetector <|-- UltralyticsDetector
     BaseDetector <|-- MockDetector
     PerceptionEventPublisher *-- OutboxStore
 ```
@@ -733,12 +754,16 @@ sequenceDiagram
         Graph-->>ChatSvc: 返回确认卡片/引导选项话术
     else 正常生成文本回答
         Graph-->>User: SSE stage: responding
-        Graph->>LLM: respond(..., response_locale, request_time_context)
+        Graph->>LLM: respond_stream(..., response_locale, request_time_context)
+        loop 逐块输出
+            LLM-->>Graph: text chunk
+            Graph-->>User: SSE stage: delta (前端实时追加渲染)
+        end
         Graph->>Graph: standards_guard 校验引用规范是否全部出自上下文
     end
 
-    ChatSvc->>Mem: 持久化本轮摘要/轮次/工具审计 (仅存原始 question，不混入时间前缀)
-    ChatSvc-->>User: SSE stage: completed (localize_response 投影繁简)
+    ChatSvc->>Mem: 短事务 2：持久化本轮摘要/轮次/工具审计 (仅存原始 question，不混入时间前缀)
+    ChatSvc-->>User: SSE stage: completed (localize_response 投影繁简，前端原子定稿替换)
 
     Note over User,WriteSvc: 用户审阅确认卡片并点击“确认执行”
     User->>WriteSvc: POST /api/v1/agent/actions/{id}/confirm

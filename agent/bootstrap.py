@@ -169,7 +169,7 @@ def build_service_container(settings: Settings, database: Database, infra: Infra
         display_timezone=settings.learning_timezone,
     )
 
-    if settings.stream_async_enabled and notification_service is not None:
+    if settings.enable_background_workers and settings.stream_async_enabled and notification_service is not None:
         def _handle_stream_event(payload: dict[str, Any]) -> None:
             if payload.get("event_type") != "violation_event":
                 return

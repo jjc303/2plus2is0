@@ -13,6 +13,7 @@ from agent.api.dependencies import get_perception_service, get_request_locale
 from agent.contracts.event_v1 import EventStatus, ViolationSeverity, ViolationType
 from agent.contracts.query import CameraStatusResponse, RiskHeatmapResponse, SafetyQueryRequest, SafetyQueryResponse, ViolationPageResponse, ViolationQuery, ViolationStatisticsResponse
 from agent.i18n import SupportedLocale, localize_response
+from agent.infra.ports import AsyncRealtimeBroadcastPort
 from agent.services.perception_service import PerceptionService
 from agent.services.sse_serializer import format_sse_comment, format_sse_event
 
@@ -117,6 +118,46 @@ async def stream_safety_events(
         yield format_sse_event("ping", {"connected": True})
         yielded_count = 1
         if max_events > 0 and yielded_count >= max_events:
+            return
+
+        if isinstance(broadcaster, AsyncRealtimeBroadcastPort):
+            async_iter = broadcaster.subscribe_async()
+            pending_next: asyncio.Task[dict[str, Any]] | None = None
+            try:
+                while not await request.is_disconnected():
+                    if pending_next is None:
+                        pending_next = asyncio.create_task(anext(async_iter))
+                    done, _ = await asyncio.wait({pending_next}, timeout=keepalive_seconds)
+                    if not done:
+                        yield format_sse_comment()
+                        continue
+                    task = pending_next
+                    pending_next = None
+                    try:
+                        item = task.result()
+                    except StopAsyncIteration:
+                        break
+                    event_type = item.get("event_type", "message")
+                    data = localize_response(item.get("data", {}), locale)
+                    yield format_sse_event(event_type, data)
+                    yielded_count += 1
+                    if max_events > 0 and yielded_count >= max_events:
+                        break
+            except (asyncio.CancelledError, GeneratorExit):
+                pass
+            finally:
+                if pending_next is not None and not pending_next.done():
+                    pending_next.cancel()
+                    try:
+                        await pending_next
+                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                        pass
+                aclose = getattr(async_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
             return
 
         iterator = broadcaster.subscribe()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from time import perf_counter
@@ -10,6 +11,7 @@ from agent.contracts.actions import GuidedSelection, PendingActionResponse
 from agent.contracts.chat import Evidence, KnowledgeCitation, ToolDecision, ToolName, ToolResult, ToolTraceItem
 
 if TYPE_CHECKING:
+    from agent.db.base import Database
     from agent.graph.chat_state import ChatGraphState
     from agent.notifications.protocol import BriefingNotificationPort
     from agent.repositories.violations import ViolationRepository
@@ -40,7 +42,8 @@ def describe_capability(cap: Capability) -> tuple[str, str]:
 
 @dataclass
 class ToolContext:
-    repository: "ViolationRepository"
+    repository: "ViolationRepository | None" = None
+    database: "Database | None" = None
     knowledge_service: "KnowledgeService | None" = None
     write_action_service: "AgentWriteActionService | None" = None
     learning_service: "LearningService | None" = None
@@ -48,6 +51,24 @@ class ToolContext:
     conversation_id: str | None = None
     model: Any = None
     extensions: dict[str, Any] = field(default_factory=dict)
+
+    @contextmanager
+    def violation_repository(self) -> Iterator["ViolationRepository"]:
+        """Yield a ViolationRepository scoped to a short DB transaction when `database` is configured.
+
+        Falls back to the pre-bound `repository` instance for backward compatibility
+        with direct unit tests and deterministic graph callers.
+        """
+        if self.database is not None:
+            from agent.repositories.violations import ViolationRepository
+
+            with self.database.session() as session:
+                yield ViolationRepository(session)
+            return
+        if self.repository is not None:
+            yield self.repository
+            return
+        raise RuntimeError("ToolContext requires either database or repository")
 
     def capabilities(self) -> frozenset[Capability]:
         active: set[Capability] = set()

@@ -17,7 +17,7 @@ from agent.domain.standards_guard import (
 )
 from agent.core.config import DEFAULT_RAG_TOP_K, DEFAULT_TOOL_MAX_CALLS
 from agent.domain.time_context import format_local_time_short, resolve_context_timezone
-from agent.llm.protocol import ChatModelPort
+from agent.llm.protocol import ChatModelPort, StreamingChatModelPort
 from agent.prompts.chat_messages import (
     DATA_SERVICE_UNAVAILABLE_ANSWER,
     MODEL_RESPONSE_FAILED_ANSWER,
@@ -52,6 +52,17 @@ def _emit_stage(
             callback(stage, tool_name, purpose)
         except Exception:
             logger.debug("Ignoring stage callback failure for stage=%s", stage, exc_info=True)
+
+
+def _emit_delta(ctx: ToolContext | None, delta: str) -> None:
+    if ctx is None or not delta:
+        return
+    callback = ctx.extensions.get("delta_callback")
+    if callable(callback):
+        try:
+            callback(delta)
+        except Exception:
+            logger.debug("Ignoring delta callback failure", exc_info=True)
 
 
 def _resolve_context(
@@ -261,16 +272,41 @@ def build_compiled_chat_graph(
             )
             full_catalog = catalog.available_catalog(ctx, prune_by_intent=False)
             capability_status = catalog.capability_summary(ctx)
-            answer = _invoke_model_respond(
-                active_model,
-                state["question"],
-                tool_results,
-                prompt_context,
-                full_catalog,
-                capability_status,
-                response_locale=state.get("response_locale", "zh-CN"),
-                request_time_context=state.get("request_time_context", ""),
-            )
+            delta_callback = ctx.extensions.get("delta_callback")
+            if callable(delta_callback) and isinstance(active_model, StreamingChatModelPort):
+                stream_kwargs = _accepted_optional_kwargs(
+                    active_model.respond_stream,
+                    {
+                        "tool_catalog": full_catalog,
+                        "capability_status": capability_status,
+                        "response_locale": state.get("response_locale", "zh-CN"),
+                        "request_time_context": state.get("request_time_context", ""),
+                    },
+                )
+                chunks: list[str] = []
+                for chunk in active_model.respond_stream(
+                    state["question"],
+                    tool_results,
+                    prompt_context,
+                    **stream_kwargs,
+                ):
+                    if chunk:
+                        chunks.append(chunk)
+                        _emit_delta(ctx, chunk)
+                answer = "".join(chunks).strip()
+                if not answer:
+                    raise ValueError("streaming model returned an empty answer")
+            else:
+                answer = _invoke_model_respond(
+                    active_model,
+                    state["question"],
+                    tool_results,
+                    prompt_context,
+                    full_catalog,
+                    capability_status,
+                    response_locale=state.get("response_locale", "zh-CN"),
+                    request_time_context=state.get("request_time_context", ""),
+                )
             if _contains_unsupported_standard_reference(answer, standards_context):
                 return {
                     "answer": UNSUPPORTED_STANDARD_ANSWER,

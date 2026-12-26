@@ -19,7 +19,8 @@ _CAMERA_TIME_FIELDS = (("reported_at_utc", "reported_at_local"),)
 
 def _query_violations(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
     query = ViolationQuery.model_validate(decision.query.model_dump(mode="json"))
-    raw_rows = [item.model_dump(mode="json") for item in ctx.repository.query_events(query)]
+    with ctx.violation_repository() as repo:
+        raw_rows = [item.model_dump(mode="json") for item in repo.query_events(query)]
     tz = resolve_context_timezone(ctx)
     data = enrich_records_local_times(raw_rows, _VIOLATION_TIME_FIELDS, tz)
     return ToolOutcome(data=data, evidence=extract_evidence(raw_rows))
@@ -27,12 +28,14 @@ def _query_violations(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
 
 def _get_violation_statistics(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
     query = ViolationQuery.model_validate(decision.query.model_dump(mode="json"))
-    data = ctx.repository.get_statistics(query).model_dump(mode="json")
+    with ctx.violation_repository() as repo:
+        data = repo.get_statistics(query).model_dump(mode="json")
     return ToolOutcome(data=data)
 
 
 def _get_camera_status(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
-    status = ctx.repository.get_camera_status(decision.camera_id) if decision.camera_id else None
+    with ctx.violation_repository() as repo:
+        status = repo.get_camera_status(decision.camera_id) if decision.camera_id else None
     if status is None:
         return ToolOutcome(data=None)
     tz = resolve_context_timezone(ctx)
@@ -41,14 +44,16 @@ def _get_camera_status(decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
 
 
 def _get_all_camera_statuses(_decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
-    raw_rows = [status.model_dump(mode="json") for status in ctx.repository.list_camera_statuses()]
+    with ctx.violation_repository() as repo:
+        raw_rows = [status.model_dump(mode="json") for status in repo.list_camera_statuses()]
     tz = resolve_context_timezone(ctx)
     data = enrich_records_local_times(raw_rows, _CAMERA_TIME_FIELDS, tz)
     return ToolOutcome(data=data)
 
 
 def _get_workforce_summary(_decision: ToolDecision, ctx: ToolContext) -> ToolOutcome:
-    return ToolOutcome(data=ctx.repository.get_workforce_summary())
+    with ctx.violation_repository() as repo:
+        return ToolOutcome(data=repo.get_workforce_summary())
 
 
 def _get_current_weather(decision: ToolDecision, _ctx: ToolContext) -> ToolOutcome:

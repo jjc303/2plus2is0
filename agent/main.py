@@ -54,7 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         task: asyncio.Task[None] | None = None
-        if app.state.knowledge_service.retriever is not None:
+        if settings.enable_background_workers and app.state.knowledge_service.retriever is not None:
             # Indexing can take minutes for a large inbox or a remote embedding
             # provider. It must never hold up the HTTP readiness check.
             task = asyncio.create_task(sync_knowledge_inbox_periodically(app))
@@ -65,6 +65,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            if getattr(app.state, "camera_management_service", None) is not None:
+                await app.state.camera_management_service.aclose()
             if getattr(app.state, "notification_service", None) is not None:
                 if isinstance(app.state.notification_service, FlushableNotificationPort):
                     await asyncio.to_thread(

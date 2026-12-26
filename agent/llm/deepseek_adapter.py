@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -9,7 +9,7 @@ from langchain_openai import ChatOpenAI
 
 from agent.contracts.chat import ToolDecision, ToolResult
 from agent.prompts import load_prompt, render_decision_prompt
-from .protocol import ChatModelPort
+from .protocol import ChatModelPort, StreamingChatModelPort
 
 
 _DECISION_PROMPT = render_decision_prompt()
@@ -17,11 +17,24 @@ _RESPONSE_PROMPT = load_prompt("response")
 _STRUCTURED_SYSTEM_PROMPT = load_prompt("structured_system")
 
 
-class DeepSeekChatModel(ChatModelPort):
-    """DeepSeek OpenAI-compatible adapter implemented through LangChain ChatOpenAI."""
+class DeepSeekChatModel(ChatModelPort, StreamingChatModelPort):
+    """OpenAI-compatible chat model adapter (DeepSeek & modern OpenAI-compatible providers)."""
 
-    def __init__(self, *, api_key: str, model_name: str, base_url: str, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model_name: str,
+        base_url: str,
+        timeout_seconds: float,
+        reasoning_effort: str = "",
+    ) -> None:
         self.model_name = model_name
+        extra_client_kwargs: dict[str, Any] = {}
+        cleaned_effort = reasoning_effort.strip()
+        if cleaned_effort:
+            extra_client_kwargs["reasoning_effort"] = cleaned_effort
+
         self._client = ChatOpenAI(
             api_key=api_key,
             model=model_name,
@@ -29,8 +42,8 @@ class DeepSeekChatModel(ChatModelPort):
             temperature=0,
             timeout=timeout_seconds,
             max_retries=1,
-            reasoning_effort="none",
             model_kwargs={"response_format": {"type": "json_object"}},
+            **extra_client_kwargs,
         )
         self._answer_client = ChatOpenAI(
             api_key=api_key,
@@ -39,7 +52,7 @@ class DeepSeekChatModel(ChatModelPort):
             temperature=0.2,
             timeout=timeout_seconds,
             max_retries=1,
-            reasoning_effort="none",
+            **extra_client_kwargs,
         )
 
     def decide(
@@ -96,7 +109,7 @@ class DeepSeekChatModel(ChatModelPort):
         assert last_error is not None
         raise last_error
 
-    def respond(
+    def _build_respond_messages(
         self,
         question: str,
         results: Sequence[ToolResult],
@@ -105,7 +118,7 @@ class DeepSeekChatModel(ChatModelPort):
         capability_status: dict[str, Any] | None = None,
         response_locale: str = "zh-CN",
         request_time_context: str = "",
-    ) -> str:
+    ) -> list[SystemMessage | HumanMessage]:
         safe_results = [result.model_dump(mode="json") for result in results]
         capability_section = ""
         if tool_catalog or capability_status:
@@ -122,7 +135,7 @@ class DeepSeekChatModel(ChatModelPort):
             )
         time_prefix = _format_time_prefix(request_time_context)
         system_prompt = _RESPONSE_PROMPT + _locale_response_instruction(response_locale)
-        message = self._answer_client.invoke([
+        return [
             SystemMessage(content=system_prompt),
             HumanMessage(
                 content=(
@@ -132,11 +145,56 @@ class DeepSeekChatModel(ChatModelPort):
                     f"已验证工具结果：{json.dumps(safe_results, ensure_ascii=False)}"
                 )
             ),
-        ])
+        ]
+
+    def respond(
+        self,
+        question: str,
+        results: Sequence[ToolResult],
+        memory_context: str = "",
+        tool_catalog: Sequence[dict[str, str]] = (),
+        capability_status: dict[str, Any] | None = None,
+        response_locale: str = "zh-CN",
+        request_time_context: str = "",
+    ) -> str:
+        messages = self._build_respond_messages(
+            question,
+            results,
+            memory_context=memory_context,
+            tool_catalog=tool_catalog,
+            capability_status=capability_status,
+            response_locale=response_locale,
+            request_time_context=request_time_context,
+        )
+        message = self._answer_client.invoke(messages)
         answer = _content_to_text(message.content).strip()
         if not answer:
             raise ValueError("DeepSeek returned an empty answer")
         return answer
+
+    def respond_stream(
+        self,
+        question: str,
+        results: Sequence[ToolResult],
+        memory_context: str = "",
+        tool_catalog: Sequence[dict[str, str]] = (),
+        capability_status: dict[str, Any] | None = None,
+        response_locale: str = "zh-CN",
+        request_time_context: str = "",
+    ) -> Iterator[str]:
+        messages = self._build_respond_messages(
+            question,
+            results,
+            memory_context=memory_context,
+            tool_catalog=tool_catalog,
+            capability_status=capability_status,
+            response_locale=response_locale,
+            request_time_context=request_time_context,
+        )
+        for chunk in self._answer_client.stream(messages):
+            text = _content_to_text(chunk.content)
+            if text:
+                yield text
 
     def generate_structured(
         self,

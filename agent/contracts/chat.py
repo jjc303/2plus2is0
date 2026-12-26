@@ -269,16 +269,18 @@ ChatStreamStage = Literal[
     "selecting_tool",
     "executing_tool",
     "responding",
+    "delta",
     "completed",
     "error",
 ]
 
 
 class ChatStreamEvent(BaseModel):
-    """Incremental progress or final payload frame emitted by /chat/stream."""
+    """Incremental progress, token delta, or final payload frame emitted by /chat/stream."""
 
     stage: ChatStreamStage
     tool_name: str | None = None
     purpose: str | None = None
+    delta: str | None = None
     detail: str | None = None
     response: ChatResponse | None = None
